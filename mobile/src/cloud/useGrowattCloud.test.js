@@ -90,7 +90,7 @@ test('requires verified selection, stores token securely, and discards a late re
   cache.readCloudCache.mockResolvedValue(null);
   cache.clearCloudCache.mockResolvedValue();
   api.accountDevices.mockResolvedValue([
-    { serial, plant: 'Roof', apiVersion: 'v4' },
+    { serial, plant: 'Roof', apiVersion: 'v4', family: 'max' },
   ]);
   api.cloudReading.mockImplementation(
     () =>
@@ -111,14 +111,15 @@ test('requires verified selection, stores token securely, and discards a late re
   expect(result.account).toEqual({ region: 'global', serial });
   expect(Keychain.setGenericPassword).toHaveBeenCalledTimes(1);
   expect(
-    JSON.parse(Keychain.setGenericPassword.mock.calls[0][1]).apiVersion,
-  ).toBe('v4');
+    JSON.parse(Keychain.setGenericPassword.mock.calls[0][1]),
+  ).toMatchObject({ apiVersion: 'v4', family: 'max' });
   expect(api.cloudReading).toHaveBeenCalledWith(
     'global',
     'secret-demo',
     serial,
     expect.anything(),
     'v4',
+    'max',
   );
   await act(async () => {
     await result.signOut();

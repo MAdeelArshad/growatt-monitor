@@ -11,8 +11,10 @@ export const isRegion = (r: unknown): r is Region =>
   typeof r === 'string' && Object.hasOwn(hosts, r);
 export const loginUrl = (region: Region) => hosts[region] + '/login';
 type ApiVersion = 'v4' | 'v1';
+export type InverterFamily = 'min' | 'max';
 export interface CloudDevice {
   apiVersion?: ApiVersion;
+  family: InverterFamily;
   serial: string;
   plant: string;
 }
@@ -218,15 +220,17 @@ async function legacyDevices(
     );
     for (const item of items) {
       const serial = text(item.device_sn ?? item.deviceSn);
+      const type = number(item.type ?? item.deviceType);
       if (
         serial &&
         /^[A-Za-z0-9]{10}$/.test(serial) &&
-        number(item.type ?? item.deviceType) === 7
+        (type === 4 || type === 7)
       )
         devices.set(serial, {
           serial,
           plant: text(plant.name) ?? 'Plant ' + id,
           apiVersion: 'v1',
+          family: type === 4 ? 'max' : 'min',
         });
     }
   }
@@ -270,6 +274,7 @@ async function discoverDevices(
   signal: AbortSignal,
 ): Promise<CloudDevice[]> {
   const devices = new Map<string, CloudDevice>();
+  const otherFamilies = new Set<string>();
   let seen = 0;
   for (let page = 1; page <= 100; page++) {
     let result: Json;
@@ -293,10 +298,11 @@ async function discoverDevices(
       throw Error('Growatt returned an unreadable device list.');
     const rows = data.data;
     for (const entry of rows) {
-      const device = object(entry),
-        serial = text(device.deviceSn);
+      const device = object(entry);
+      const serial = text(device.deviceSn);
+      const family = text(device.deviceType)?.toLowerCase();
       if (
-        device.deviceType === 'min' &&
+        (family === 'min' || family === 'max') &&
         serial &&
         /^[A-Za-z0-9]{10}$/.test(serial)
       )
@@ -304,11 +310,36 @@ async function discoverDevices(
           serial,
           plant: text(device.plantName) ?? '',
           apiVersion: 'v4',
+          family,
         });
+      else if (
+        family &&
+        ['inv', 'storage', 'sph', 'spa', 'wit', 'sph-s', 'noah'].includes(
+          family,
+        )
+      )
+        otherFamilies.add(family);
     }
     seen += rows.length;
-    if (lastDevicePage(data, page, seen, rows.length))
+    if (lastDevicePage(data, page, seen, rows.length)) {
+      if (!seen)
+        throw Error(
+          'Growatt returned no devices for this token in the selected region. Check the inverter under My device list in ShinePhone.',
+        );
+      if (!devices.size) {
+        const types = otherFamilies.size
+          ? ' (' + [...otherFamilies].join(', ') + ')'
+          : '';
+        throw Error(
+          'Growatt returned ' +
+            seen +
+            (seen === 1 ? ' device' : ' devices') +
+            types +
+            '. None had a supported inverter family and serial number.',
+        );
+      }
       return [...devices.values()];
+    }
     if (page < 100) await waitForNextPage(signal);
   }
   throw Error('Growatt returned too many devices for this personal monitor.');
@@ -322,13 +353,19 @@ export async function accountDevices(
   const devices = await discoverDevices(region, token, signal);
   if (!devices.length)
     throw Error(
-      'This account has no TL-X/MOD-family inverter in the selected region. Check the account owner and token in ShinePhone.',
+      'Growatt returned no supported inverters for the plants on this account. Check the inverter under My device list in ShinePhone.',
     );
   return devices;
 }
 
 function checkSerial(record: Json, serial: string) {
-  for (const key of ['device_sn', 'deviceSn', 'tlx_sn', 'serialNum']) {
+  for (const key of [
+    'device_sn',
+    'deviceSn',
+    'tlx_sn',
+    'max_sn',
+    'serialNum',
+  ]) {
     const sn = text(record[key]);
     if (sn && sn !== serial)
       throw Error('Growatt returned readings for another inverter.');
@@ -339,6 +376,7 @@ export function decodeCloudReading(
   response: Json,
   serial: string,
   receivedAt: string,
+  family: InverterFamily = 'min',
 ): CloudReading {
   const data = object(response.data);
   checkSerial(response, serial);
@@ -377,24 +415,45 @@ export function decodeCloudReading(
   ]);
   group('grid', 'Three-phase grid', [
     ['fac', 'Grid frequency', 'Hz'],
-    ['vac1', 'Phase R voltage', 'V'],
-    ['iac1', 'Phase R current', 'A'],
-    ['vac2', 'Phase S voltage', 'V'],
-    ['iac2', 'Phase S current', 'A'],
-    ['vac3', 'Phase T voltage', 'V'],
-    ['iac3', 'Phase T current', 'A'],
+    [family === 'max' ? 'vacr' : 'vac1', 'Phase R voltage', 'V'],
+    [family === 'max' ? 'iacr' : 'iac1', 'Phase R current', 'A'],
+    [family === 'max' ? 'vacs' : 'vac2', 'Phase S voltage', 'V'],
+    [family === 'max' ? 'iacs' : 'iac2', 'Phase S current', 'A'],
+    [family === 'max' ? 'vact' : 'vac3', 'Phase T voltage', 'V'],
+    [family === 'max' ? 'iact' : 'iac3', 'Phase T current', 'A'],
   ]);
-  group('thermal', 'Reported temperatures', [
-    ['temp1', 'Temperature sensor 1', '°C'],
-    ['temp2', 'Temperature sensor 2', '°C'],
-    ['temp3', 'Temperature sensor 3', '°C'],
-  ]);
+  group(
+    'thermal',
+    'Reported temperatures',
+    family === 'max'
+      ? [
+          ['temperature2', 'Inverter temperature', '°C'],
+          ['temperature', 'Ambient sensor 1', '°C'],
+          ['temperature3', 'Temperature sensor 3', '°C'],
+          ['temperature4', 'Output temperature', '°C'],
+          ['temperature5', 'Ambient sensor 2', '°C'],
+          ['ipmTemperature', 'Power module temperature', '°C'],
+        ]
+      : [
+          ['temp1', 'Temperature sensor 1', '°C'],
+          ['temp2', 'Temperature sensor 2', '°C'],
+          ['temp3', 'Temperature sensor 3', '°C'],
+        ],
+  );
   group('output', 'Inverter output', [
     ['pac', 'AC output power', 'W'],
     ['ppv', 'Total PV input power', 'W'],
     ['eacToday', 'AC energy today', 'kWh'],
     ['eacTotal', 'Lifetime AC energy', 'kWh'],
   ]);
+  const status = text(data.statusText) ?? number(data.status);
+  if (status !== null)
+    groups.push({
+      id: 'status',
+      title: 'Inverter status',
+      at,
+      rows: [{ label: 'Operating state', value: status }],
+    });
   return {
     serial,
     at,
@@ -416,19 +475,22 @@ export async function cloudReading(
   serial: string,
   signal: AbortSignal,
   version: ApiVersion = 'v1',
+  family: InverterFamily = 'min',
 ) {
+  const legacyFamily = family === 'max' ? 'max' : 'tlx';
+  const serialParam = legacyFamily + '_sn';
   let reply: Json;
   if (version === 'v4') {
     const result = await request(
       region,
       token,
       'new-api/queryLastData',
-      { deviceSn: serial, deviceType: 'min' },
+      { deviceSn: serial, deviceType: family },
       signal,
       'v4',
       'POST',
     );
-    const rows = object(result.data).min;
+    const rows = object(result.data)[family];
     if (!Array.isArray(rows))
       throw Error('Growatt returned an unreadable inverter reading.');
     const selected = rows
@@ -441,14 +503,19 @@ export async function cloudReading(
     reply = await request(
       region,
       token,
-      'device/tlx/tlx_last_data',
-      { tlx_sn: serial },
+      'device/' + legacyFamily + '/' + legacyFamily + '_last_data',
+      { [serialParam]: serial },
       signal,
       'v1',
       'POST',
     );
   }
-  const sample = decodeCloudReading(reply, serial, new Date().toISOString());
+  const sample = decodeCloudReading(
+    reply,
+    serial,
+    new Date().toISOString(),
+    family,
+  );
   // Growatt supplies the plant-local calendar time. Traveling phones can be in a different time zone.
   const day = sample.plantTime?.match(/^\d{4}-\d{2}-\d{2}/)?.[0];
   if (!day) return sample;
@@ -459,8 +526,13 @@ export async function cloudReading(
       const response = await request(
         region,
         token,
-        'device/tlx/alarm_data',
-        { tlx_sn: serial, date: day, page: String(page), perpage: '100' },
+        'device/' + legacyFamily + '/alarm_data',
+        {
+          [serialParam]: serial,
+          date: day,
+          page: String(page),
+          perpage: '100',
+        },
         signal,
         'v1',
         'POST',

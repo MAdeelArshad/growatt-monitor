@@ -18,6 +18,7 @@ import {
   type Region,
   type CloudDevice,
   type CloudReading,
+  type InverterFamily,
 } from './api';
 export { loginUrl } from './api';
 export type { Region, CloudReading, CloudDevice } from './api';
@@ -29,6 +30,7 @@ interface Session {
   serial: string;
   token: string;
   apiVersion?: 'v1' | 'v4';
+  family?: InverterFamily; // Earlier releases only allowed MIN devices.
 }
 const reason = (err: unknown) =>
   err instanceof Error ? err.message : 'Growatt could not be reached.';
@@ -105,6 +107,9 @@ export function useGrowattCloud(
             !isRegion(value.region) ||
             !/^[A-Za-z0-9]{10}$/.test(value.serial) ||
             typeof value.token !== 'string' ||
+            (value.family !== undefined &&
+              value.family !== 'min' &&
+              value.family !== 'max') ||
             !value.token
           )
             throw Error('Reconnect your Growatt account.');
@@ -186,6 +191,7 @@ export function useGrowattCloud(
           current.serial,
           controller.signal,
           current.apiVersion,
+          current.family,
         );
         if (controller.signal.aborted || version !== generation.current) return;
         state.failures = 0;
@@ -291,6 +297,7 @@ export function useGrowattCloud(
       region: credentials.region,
       token: credentials.token,
       apiVersion: selected.apiVersion,
+      family: selected.family,
       serial,
     };
     await enqueue(async () => {

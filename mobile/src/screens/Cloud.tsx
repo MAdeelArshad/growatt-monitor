@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import {
   loginUrl,
+  type CloudReading,
   type Region,
   type useGrowattCloud,
 } from '../cloud/useGrowattCloud';
@@ -269,6 +270,12 @@ export function Account() {
     </KeyboardAvoidingView>
   );
 }
+function reportTime(report: CloudReading, now: number) {
+  if (report.plantTime) return 'Plant time ' + report.plantTime;
+  if (report.at) return 'Measured ' + observed(report.at, now, true);
+  return 'Measurement time unavailable';
+}
+
 export function CloudOverview({
   pair,
   details,
@@ -281,8 +288,6 @@ export function CloudOverview({
   const { cloud, cloudError, account } = useCloud();
   const { status } = useData();
   const now = useContext(ClockContext);
-  const at = cloud?.at ? observed(cloud.at, now, true) : cloud?.plantTime;
-  const stamp = cloud?.at ? 'Measured ' : 'Plant time ';
   return (
     <ScrollView style={s.page} contentContainerStyle={s.container}>
       <View style={s.titleSpace}>
@@ -303,11 +308,7 @@ export function CloudOverview({
           <Text style={a.unit}>kW</Text>
         </Text>
         <Text style={a.heroSmall}>
-          {at
-            ? stamp + at
-            : cloud
-            ? 'Measurement time unavailable'
-            : 'Awaiting first cloud reading'}
+          {cloud ? reportTime(cloud, now) : 'Awaiting first cloud reading'}
         </Text>
       </View>
       {!!cloudError && (
@@ -364,9 +365,6 @@ export function CloudDetails({ controls }: { controls: React.ReactNode }) {
       renderItem={({ item }) => (
         <GroupCard group={item}>
           {!!item.source && <Text style={s.small}>{item.source}</Text>}
-          {item.at && (
-            <Text style={s.small}>Reported {observed(item.at, now, true)}</Text>
-          )}
           <Rows group={item} />
         </GroupCard>
       )}
@@ -378,11 +376,7 @@ export function CloudDetails({ controls }: { controls: React.ReactNode }) {
           <Text style={s.body}>Growatt Cloud · {account?.serial}</Text>
           {!!cloud && (
             <Text style={s.small}>
-              {cloud.at
-                ? 'Last reported ' + observed(cloud.at, now, true)
-                : cloud.plantTime
-                ? 'Plant time ' + cloud.plantTime
-                : 'Measurement time unavailable'}
+              {reportTime(cloud, now)}
             </Text>
           )}
           {!!cloudError && <Note error>{cloudError}</Note>}

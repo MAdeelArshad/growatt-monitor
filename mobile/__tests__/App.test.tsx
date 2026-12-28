@@ -136,7 +136,7 @@ test('account gate masks the token, submits the selected region and lists only a
   });
   expect(cloud.authenticate).toHaveBeenCalledWith('au', 'test-only-token');
   expect(tree.root.findByType(TextInput).props.value).toBe('');
-  cloud.devices = [{ serial, plant: 'Test plant' }];
+  cloud.devices = [{ serial, plant: 'Test plant', family: 'max' }];
   await act(async () => tree.update(<App />));
   const candidate = control('Select inverter ' + serial);
   await act(async () => {
@@ -193,7 +193,7 @@ test('stale or foreign local readings are never presented as live for the chosen
   cloud.source = 'cloud';
   cloud.cloud = {
     serial,
-    at: null,
+    at: '2026-12-28T05:41:00.000Z',
     plantTime: '2026-12-28 13:41:00',
     receivedAt: now,
     acW: 2400,
@@ -209,6 +209,7 @@ test('stale or foreign local readings are never presented as live for the chosen
   await render(<App />);
   expect(hasText('Reported AC output')).toBe(true);
   expect(hasText('Plant time 2026-12-28 13:41:00')).toBe(true);
+  cloud.cloud.at = null;
   expect(hasText('Current output')).toBe(false);
   expect(hasText('Saved on phone')).toBe(false);
   model.target = { host: '192.168.1.42', serial };
