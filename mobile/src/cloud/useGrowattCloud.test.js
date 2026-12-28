@@ -19,6 +19,8 @@ jest.mock('react-native-keychain', () => ({
 }));
 jest.mock('../model/cloudCache', () => ({
   readCloudCache: jest.fn(),
+  readRetryAfter: jest.fn(),
+  saveRetryAfter: jest.fn(),
   writeCloudCache: jest.fn(),
   clearCloudCache: jest.fn(),
 }));
@@ -36,6 +38,8 @@ function Probe({ sample = null, status = 'stale' }) {
 beforeEach(() => {
   jest.useFakeTimers();
   jest.clearAllMocks();
+  cache.readRetryAfter.mockResolvedValue(0);
+  cache.saveRetryAfter.mockResolvedValue();
 });
 afterEach(async () => {
   if (root) await act(async () => root.unmount());
@@ -85,7 +89,9 @@ test('requires verified selection, stores token securely, and discards a late re
   Keychain.setGenericPassword.mockResolvedValue(true);
   cache.readCloudCache.mockResolvedValue(null);
   cache.clearCloudCache.mockResolvedValue();
-  api.accountDevices.mockResolvedValue([{ serial, plant: 'Roof' }]);
+  api.accountDevices.mockResolvedValue([
+    { serial, plant: 'Roof', apiVersion: 'v4' },
+  ]);
   api.cloudReading.mockImplementation(
     () =>
       new Promise(resolve => {
@@ -104,6 +110,16 @@ test('requires verified selection, stores token securely, and discards a late re
   });
   expect(result.account).toEqual({ region: 'global', serial });
   expect(Keychain.setGenericPassword).toHaveBeenCalledTimes(1);
+  expect(
+    JSON.parse(Keychain.setGenericPassword.mock.calls[0][1]).apiVersion,
+  ).toBe('v4');
+  expect(api.cloudReading).toHaveBeenCalledWith(
+    'global',
+    'secret-demo',
+    serial,
+    expect.anything(),
+    'v4',
+  );
   await act(async () => {
     await result.signOut();
   });
@@ -113,4 +129,36 @@ test('requires verified selection, stores token securely, and discards a late re
   expect(result.account).toBe(null);
   expect(result.cloud).toBe(null);
   expect(cache.writeCloudCache).not.toHaveBeenCalled();
+});
+
+test('persists a server cooldown on the phone and rejects another sign-in before making a network request', async () => {
+  Keychain.getGenericPassword.mockResolvedValue(false);
+  const retryAt = Date.now() + 8 * 60_000;
+  api.accountDevices.mockRejectedValueOnce(
+    new api.GrowattRateLimitError(retryAt),
+  );
+  await act(async () => {
+    root = TestRenderer.create(<Probe />);
+  });
+  await act(async () => {
+    await expect(
+      result.authenticate('global', 'fixture-token'),
+    ).rejects.toThrow();
+  });
+  expect(cache.saveRetryAfter).toHaveBeenCalledWith('login', retryAt);
+  expect(result.loginRetryAt).toBe(retryAt);
+  await act(async () => {
+    root.unmount();
+  });
+  cache.readRetryAfter.mockResolvedValue(retryAt);
+  await act(async () => {
+    root = TestRenderer.create(<Probe />);
+  });
+  expect(result.loginRetryAt).toBe(retryAt);
+  await expect(result.authenticate('cn', 'fixture-token')).rejects.toThrow();
+  expect(api.accountDevices).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    jest.advanceTimersByTime(8 * 60_000 + 3000);
+  });
+  expect(result.loginRetryAt).toBeNull();
 });

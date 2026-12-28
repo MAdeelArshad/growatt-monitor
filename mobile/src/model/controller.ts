@@ -11,8 +11,13 @@ export interface MonitorState extends DeviceSnapshot {
   progress: {checked: number; total: number} | null;
 }
 
-type Network = Pick<typeof logger, 'discover' | 'verify' | 'monitor'>;
+type Network = Pick<typeof logger, 'preparePairing' | 'discover' | 'verify' | 'monitor'>;
 type Operation = 'scan' | 'connect' | 'monitor' | 'disconnect';
+
+interface PermissionPrompt {
+  returnedToApp: boolean;
+  resume?: () => void;
+}
 
 function checkSignal(signal: AbortSignal) {
   if (signal.aborted) {
@@ -34,6 +39,7 @@ export class MonitorController {
   private store?: MonitorStore;
   private loading?: Promise<void>;
   private current?: {kind: Operation; controller: AbortController};
+  private permissionPrompt?: PermissionPrompt;
   private finished: Promise<void> = Promise.resolve();
   private freshnessTimer?: ReturnType<typeof setTimeout>;
 
@@ -59,6 +65,8 @@ export class MonitorController {
     clearTimeout(this.freshnessTimer);
     this.current?.controller.abort();
     this.current = undefined;
+    this.permissionPrompt?.resume?.();
+    this.permissionPrompt = undefined;
   }
 
   // Every new network owner waits for the previous owner's socket and in-flight
@@ -108,6 +116,16 @@ export class MonitorController {
   setForeground(active: boolean) {
     const changed = this.foreground !== active;
     this.foreground = active;
+    if (this.permissionPrompt) {
+      if (active) {
+        if (changed) this.permissionPrompt.returnedToApp = true;
+        this.permissionPrompt.resume?.();
+        return;
+      }
+      // The Android permission activity pauses our activity. No socket has
+      // opened yet. A second departure after returning is a normal suspension.
+      if (!this.permissionPrompt.returnedToApp) return;
+    }
     if (!active) {
       this.abort();
       const status = this.state.status === 'storage_error' ? 'storage_error' : this.idleStatus(this.state.target);
@@ -176,11 +194,28 @@ export class MonitorController {
     if (!this.store) throw new Error('Phone storage is unavailable.');
   }
 
+  private async preparePairing(serial: string, signal: AbortSignal) {
+    const prompt: PermissionPrompt = {returnedToApp: false};
+    try {
+      await this.network.preparePairing(serial, signal, () => { this.permissionPrompt = prompt; });
+      checkSignal(signal);
+      // Both the native grant and the return to foreground must have arrived.
+      if (this.permissionPrompt === prompt && !this.foreground) {
+        await new Promise<void>(resolve => { prompt.resume = resolve; });
+        checkSignal(signal);
+      }
+      this.canConnect(serial);
+    } finally {
+      if (this.permissionPrompt === prompt) this.permissionPrompt = undefined;
+    }
+  }
+
   scan = async (serial: string): Promise<Target[]> => {
     this.canConnect(serial);
     const status = this.visible.target ? 'stale' : 'unconfigured';
     this.update({progress: {checked: 0, total: 0}, status});
     return this.run('scan', async signal => {
+      await this.preparePairing(serial, signal);
       const found = await this.network.discover(serial, signal, (checked, total) => {
         if (!signal.aborted) this.update({progress: {checked, total}});
       });
@@ -201,6 +236,7 @@ export class MonitorController {
     this.update({status: 'connecting', progress: null});
     await this.run('connect', async signal => {
       try {
+        await this.preparePairing(target.serial, signal);
         await this.network.verify(target.host, target.serial, signal);
       } catch (error) {
         if (!signal.aborted) {

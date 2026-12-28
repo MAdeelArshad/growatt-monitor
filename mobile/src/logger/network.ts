@@ -48,7 +48,7 @@ export function permissionError() {
   return error;
 }
 
-export async function checkPermission(signal: AbortSignal, prompt: boolean) {
+export async function checkPermission(signal: AbortSignal, onPrompt?: () => void) {
   checkActive(signal);
   if (Platform.OS !== 'android' || Number(Platform.Version) < 37) {
     return;
@@ -58,7 +58,11 @@ export async function checkPermission(signal: AbortSignal, prompt: boolean) {
     return;
   }
   checkActive(signal);
-  if (!prompt || (await PermissionsAndroid.request(permission)) !== PermissionsAndroid.RESULTS.GRANTED) {
+  if (!onPrompt) throw permissionError();
+  onPrompt();
+  const result = await PermissionsAndroid.request(permission);
+  checkActive(signal);
+  if (result !== PermissionsAndroid.RESULTS.GRANTED) {
     throw permissionError();
   }
 }

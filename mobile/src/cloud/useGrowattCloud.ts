@@ -6,10 +6,13 @@ import type { Target } from '../logger';
 import {
   clearCloudCache,
   readCloudCache,
+  readRetryAfter,
+  saveRetryAfter,
   writeCloudCache,
 } from '../model/cloudCache';
 import {
   accountDevices,
+  GrowattRateLimitError,
   cloudReading,
   isRegion,
   type Region,
@@ -25,6 +28,7 @@ interface Session {
   region: Region;
   serial: string;
   token: string;
+  apiVersion?: 'v1' | 'v4';
 }
 const reason = (err: unknown) =>
   err instanceof Error ? err.message : 'Growatt could not be reached.';
@@ -60,6 +64,7 @@ export function useGrowattCloud(
     AppState.currentState !== 'background',
   );
   const [now, setNow] = useState(Date.now);
+  const [loginLimit, setLoginLimit] = useState(0);
   const generation = useRef(0);
   const draft = useRef<{ region: Region; token: string } | null>(null);
   const auth = useRef<AbortController | null>(null);
@@ -83,6 +88,14 @@ export function useGrowattCloud(
   useEffect(() => {
     let active = true;
     const version = generation.current;
+    readRetryAfter('login')
+      .then(until => {
+        if (active) setLoginLimit(previous => Math.max(previous, until));
+      })
+      .catch(() => {
+        if (active)
+          setRestoreError('The saved Growatt retry time could not be read.');
+      });
     (async () => {
       try {
         const saved = await Keychain.getGenericPassword({ service });
@@ -172,11 +185,16 @@ export function useGrowattCloud(
           current.token,
           current.serial,
           controller.signal,
+          current.apiVersion,
         );
         if (controller.signal.aborted || version !== generation.current) return;
         state.failures = 0;
         setCloud(result);
         setCloudError(null);
+        if (result.alarmRetryAt && result.alarmRetryAt > state.due) {
+          state.due = result.alarmRetryAt;
+          await saveRetryAfter(key, state.due);
+        }
         await enqueue(async () => {
           if (version === generation.current)
             await writeCloudCache(
@@ -191,6 +209,14 @@ export function useGrowattCloud(
         state.due =
           Date.now() + interval * 2 ** Math.min(2, state.failures - 1);
         setCloudError(reason(err));
+        if (err instanceof GrowattRateLimitError) {
+          state.due = Math.max(state.due, err.retryAt);
+          await saveRetryAfter(key, state.due).catch(() =>
+            setCloudError(
+              reason(err) + ' The phone could not save this retry time.',
+            ),
+          );
+        }
       }
       if (!controller.signal.aborted)
         timer = setTimeout(
@@ -199,9 +225,16 @@ export function useGrowattCloud(
         );
     }
     // Respect the server's cadence across app restarts and local/cloud handovers.
-    readCloudCache(session.region, session.serial)
-      .then(saved => {
-        if (saved && !controller.signal.aborted) {
+    Promise.all([
+      readCloudCache(session.region, session.serial),
+      readRetryAfter(key),
+    ])
+      .then(([saved, retryAt]) => {
+        if (controller.signal.aborted) return;
+        throttle.current.due = Math.max(throttle.current.due, retryAt);
+        if (retryAt > Date.now())
+          setCloudError(new GrowattRateLimitError(retryAt).message);
+        if (saved) {
           const last = Date.parse(JSON.parse(saved).receivedAt);
           if (Number.isFinite(last) && last <= Date.now())
             throttle.current.due = Math.max(
@@ -223,24 +256,41 @@ export function useGrowattCloud(
     const token = tokenInput.trim();
     if (!token || /[\s\r\n]/.test(token) || token.length > 2048)
       throw Error('Enter the API token from your Growatt owner account.');
-    auth.current?.abort();
+    if (auth.current) throw Error('The account lookup is already in progress.');
+    if (loginLimit > Date.now()) throw new GrowattRateLimitError(loginLimit);
     draft.current = null;
     setDevices([]);
     setRestoreError(null);
     const controller = new AbortController();
     auth.current = controller;
-    const results = await accountDevices(region, token, controller.signal);
-    if (controller.signal.aborted) return;
-    draft.current = { region, token };
-    setDevices(results);
+    try {
+      const savedLimit = await readRetryAfter('login');
+      if (savedLimit > Date.now()) throw new GrowattRateLimitError(savedLimit);
+      const results = await accountDevices(region, token, controller.signal);
+      if (controller.signal.aborted) return;
+      draft.current = { region, token };
+      setDevices(results);
+    } catch (err) {
+      if (!controller.signal.aborted && err instanceof GrowattRateLimitError) {
+        setLoginLimit(err.retryAt);
+        await saveRetryAfter('login', err.retryAt).catch(() =>
+          setRestoreError('This phone could not save the Growatt retry time.'),
+        );
+      }
+      throw err;
+    } finally {
+      if (auth.current === controller) auth.current = null;
+    }
   };
   const select = async (serial: string) => {
     const credentials = draft.current ?? session;
-    if (!credentials || !devices.some(d => d.serial === serial))
+    const selected = devices.find(d => d.serial === serial);
+    if (!credentials || !selected)
       throw Error('Choose an inverter from your Growatt account.');
     const next: Session = {
       region: credentials.region,
       token: credentials.token,
+      apiVersion: selected.apiVersion,
       serial,
     };
     await enqueue(async () => {
@@ -295,5 +345,6 @@ export function useGrowattCloud(
     cloudError,
     source,
     restoreError,
+    loginRetryAt: loginLimit > now ? loginLimit : null,
   };
 }

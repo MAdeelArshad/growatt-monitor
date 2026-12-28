@@ -16,9 +16,14 @@ export interface LoggerUpdate {
   message?: string;
 }
 
+export async function preparePairing(serial: string, signal: AbortSignal, onPrompt: () => void) {
+  checkSerial(serial);
+  await checkPermission(signal, onPrompt);
+}
+
 export async function verify(host: string, serial: string, signal: AbortSignal): Promise<Target> {
   checkSerial(serial);
-  await checkPermission(signal, true);
+  await checkPermission(signal);
   const target = {host, serial};
   const session = await LoggerSession.open(target, await currentWifi(signal), signal);
   session.close();
@@ -30,7 +35,7 @@ export async function discover(
   serial: string, signal: AbortSignal, onProgress: (checked: number, total: number) => void,
 ): Promise<Target[]> {
   checkSerial(serial);
-  await checkPermission(signal, true);
+  await checkPermission(signal);
   const network = await currentWifi(signal);
   const hosts = candidates(network);
   // The Android native client has two connection threads; iOS can run four.
@@ -120,7 +125,6 @@ export async function monitor(target: Target, signal: AbortSignal, onUpdate: (up
   let session: LoggerSession | undefined;
   let localAddress: string | undefined;
   let energy = emptyEnergy;
-  let prompt = true;
   try {
     if (!signal.aborted) {
       await onUpdate({status: 'connecting'});
@@ -137,9 +141,7 @@ export async function monitor(target: Target, signal: AbortSignal, onUpdate: (up
           session = undefined;
         }
         if (!session) {
-          const mayPrompt = prompt;
-          prompt = false;
-          await checkPermission(signal, mayPrompt);
+          await checkPermission(signal);
           session = await LoggerSession.open(target, network, signal);
           localAddress = network.address;
           groups.push(identityGroup(target.serial), connectionGroup(target.host));

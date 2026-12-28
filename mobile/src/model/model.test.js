@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {MonitorController} from './controller';
 import {MonitorStore} from './store';
-import {clearCloudCache, readCloudCache, writeCloudCache} from './cloudCache';
+import {clearCloudCache, readCloudCache, readRetryAfter, saveRetryAfter, writeCloudCache} from './cloudCache';
 
 jest.mock('@op-engineering/op-sqlite', () => ({open: jest.fn()}));
 const {open} = require('@op-engineering/op-sqlite');
@@ -126,7 +126,11 @@ test('cache distinguishes regions and serials, and sign-out removes every cloud 
     expect(await readCloudCache('us', first.serial)).toBe('US first');
     expect(await readCloudCache('eu', second.serial)).toBe('EU second');
     expect(await readCloudCache('us', second.serial)).toBeNull();
+    expect(await readRetryAfter('login')).toBe(0);
+    await saveRetryAfter('login', 420000);
+    await saveRetryAfter('login', 300000);
     await clearCloudCache();
+    expect(await readRetryAfter('login')).toBe(420000);
     expect(await readCloudCache('eu', first.serial)).toBeNull();
     expect(await readCloudCache('us', first.serial)).toBeNull();
   } finally { db.close(); }
@@ -136,6 +140,7 @@ test('background aborts scans and samples, and switching serials waits for teard
   const db = database();
   const runs = [];
   const network = {
+    preparePairing: jest.fn(async () => {}),
     verify: jest.fn(async () => {}),
     monitor: jest.fn(async (target, signal, emit) => {
       runs.push({target, signal, emit});
@@ -200,6 +205,7 @@ test('foreground resume during a target commit opens only the newly selected ser
   });
   const reads = [];
   const network = {
+    preparePairing: jest.fn(async () => {}),
     verify: async () => {},
     monitor: async (target, signal) => {
       reads.push(target);
@@ -235,6 +241,7 @@ test('a remembered logger waits for its account, and changing or clearing the ac
   const active = [];
   const untilCancelled = signal => new Promise(resolve => signal.addEventListener('abort', resolve));
   const network = {
+    preparePairing: jest.fn(async () => {}),
     verify: jest.fn(async (host, serial, signal) => { await untilCancelled(signal); }),
     discover: jest.fn(async (serial, signal) => { await untilCancelled(signal); return [first]; }),
     monitor: jest.fn(async (target, signal) => {
@@ -263,6 +270,7 @@ test('a remembered logger waits for its account, and changing or clearing the ac
     expect(network.discover).not.toHaveBeenCalled();
     expect(network.verify).not.toHaveBeenCalled();
     expect(network.monitor).not.toHaveBeenCalled();
+    expect(network.preparePairing).not.toHaveBeenCalled();
 
     const connecting = monitor.connect(second);
     await turn();
@@ -294,4 +302,102 @@ test('a remembered logger waits for its account, and changing or clearing the ac
     monitor.setForeground(false);
     db.close();
   }
+});
+
+function permissionFixture() {
+  const db = database();
+  let grant, deny;
+  const response = new Promise((resolve, reject) => { grant = resolve; deny = reject; });
+  const network = {
+    preparePairing: jest.fn(async (serial, signal, onPrompt) => {
+      onPrompt();
+      await response;
+    }),
+    discover: jest.fn(async () => [first]),
+    verify: jest.fn(async () => first),
+    monitor: jest.fn(async (target, signal) => {
+      await new Promise(resolve => signal.addEventListener('abort', resolve));
+    }),
+  };
+  const model = new MonitorController(() => new MonitorStore(db), network);
+  model.setAccountSerial(first.serial);
+  model.setForeground(true);
+  return {
+    model, network, grant, deny,
+    close: () => { model.setAccountSerial(null); model.setForeground(false); db.close(); },
+  };
+}
+
+test.each(['scan', 'connect'])('%s continues once after Android grants permission and restores the activity', async kind => {
+  const {model, network, grant, close} = permissionFixture();
+  try {
+    await turn();
+    const attempt = kind === 'scan' ? model.scan(first.serial) : model.connect(first);
+    await turn();
+    model.setForeground(false);
+    // Android may deliver these callbacks in either order.
+    if (kind === 'scan') grant();
+    else model.setForeground(true);
+    await turn();
+    expect(network.discover).not.toHaveBeenCalled();
+    expect(network.verify).not.toHaveBeenCalled();
+    if (kind === 'scan') model.setForeground(true);
+    else grant();
+    await attempt;
+    expect(network.preparePairing).toHaveBeenCalledTimes(1);
+    expect(kind === 'scan' ? network.discover : network.verify).toHaveBeenCalledTimes(1);
+  } finally { close(); }
+});
+
+test('denial is reported without searching or requesting permission again on resume', async () => {
+  const {model, network, deny, close} = permissionFixture();
+  try {
+    await turn();
+    const attempt = model.scan(first.serial);
+    await turn();
+    model.setForeground(false);
+    deny(new Error('Nearby devices access denied'));
+    await expect(attempt).rejects.toThrow('Nearby devices access denied');
+    model.setForeground(true);
+    await turn();
+    expect(network.discover).not.toHaveBeenCalled();
+    expect(network.preparePairing).toHaveBeenCalledTimes(1);
+    expect(model.snapshot().progress).toBeNull();
+  } finally { close(); }
+});
+
+test('leaving the app again while the permission result is pending cancels pairing', async () => {
+  const {model, network, grant, close} = permissionFixture();
+  try {
+    await turn();
+    const attempt = model.connect(first);
+    await turn();
+    model.setForeground(false);
+    model.setForeground(true);
+    model.setForeground(false);
+    grant();
+    await expect(attempt).rejects.toMatchObject({name: 'AbortError'});
+    model.setForeground(true);
+    await turn();
+    expect(network.verify).not.toHaveBeenCalled();
+    expect(network.preparePairing).toHaveBeenCalledTimes(1);
+  } finally { close(); }
+});
+
+test('changing the selected serial cancels a grant that is waiting for foreground', async () => {
+  const {model, network, grant, close} = permissionFixture();
+  try {
+    await turn();
+    const attempt = model.scan(first.serial);
+    await turn();
+    model.setForeground(false);
+    grant();
+    await turn();
+    model.setAccountSerial(second.serial);
+    await expect(attempt).rejects.toMatchObject({name: 'AbortError'});
+    model.setForeground(true);
+    await turn();
+    expect(network.discover).not.toHaveBeenCalled();
+    expect(model.snapshot().progress).toBeNull();
+  } finally { close(); }
 });

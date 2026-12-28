@@ -10,7 +10,9 @@ export type Region = keyof typeof hosts;
 export const isRegion = (r: unknown): r is Region =>
   typeof r === 'string' && Object.hasOwn(hosts, r);
 export const loginUrl = (region: Region) => hosts[region] + '/login';
+type ApiVersion = 'v4' | 'v1';
 export interface CloudDevice {
+  apiVersion?: ApiVersion;
   serial: string;
   plant: string;
 }
@@ -32,6 +34,7 @@ export interface CloudReading {
   alarms: CloudAlarm[] | null;
   alarmDay: string | null;
   alarmError: string | null;
+  alarmRetryAt?: number;
 }
 type Json = Record<string, unknown>;
 function object(v: unknown): Json {
@@ -46,13 +49,57 @@ function number(v: unknown) {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }
+export class GrowattRateLimitError extends Error {
+  constructor(readonly retryAt: number) {
+    super(
+      'Growatt is limiting requests. Try again after ' +
+        new Date(retryAt).toLocaleString() +
+        '.',
+    );
+    this.name = 'GrowattRateLimitError';
+  }
+}
+
+class UnsupportedRoute extends Error {}
+
+function rateLimit(response: Response) {
+  const now = Date.now();
+  const value = response.headers?.get('Retry-After')?.trim() ?? '';
+  const retryAt = /^\d+$/.test(value)
+    ? now + Number(value) * 1000
+    : /^(sun|mon|tue|wed|thu|fri|sat)/i.test(value)
+    ? Date.parse(value)
+    : NaN;
+  const minimum = now + 5 * 60_000;
+  return new GrowattRateLimitError(
+    Number.isFinite(new Date(retryAt).getTime())
+      ? Math.max(minimum, retryAt)
+      : minimum,
+  );
+}
+
+function rejectCode(code: number, response: Response) {
+  if ([100, 102, 10012].includes(code)) throw rateLimit(response);
+  if (code === 2)
+    throw Error(
+      'Growatt rejected this token. Check the token and the region selected for your account.',
+    );
+  if ([3, 12, 101, 10011].includes(code))
+    throw Error(
+      'Growatt denied permission. Check that the owner token can access this inverter in the selected region.',
+    );
+  if (code === 5) throw Error('Growatt reports that the inverter is offline.');
+  throw Error('Growatt could not complete this request (code ' + code + ').');
+}
+
 async function request(
   region: Region,
   token: string,
   path: string,
   params: Record<string, string>,
   signal: AbortSignal,
-  post = false,
+  version: ApiVersion = 'v1',
+  method: 'GET' | 'POST' = 'GET',
 ): Promise<Json> {
   if (signal.aborted) throw Error('Cancelled');
   const controller = new AbortController();
@@ -64,39 +111,53 @@ async function request(
       ([key, val]) => encodeURIComponent(key) + '=' + encodeURIComponent(val),
     )
     .join('&');
-  const url = hosts[region] + '/v1/' + path + (post ? '' : '?' + query);
+  const form = method === 'POST' && version === 'v1';
+  const url =
+    hosts[region] + '/' + version + '/' + path + (form ? '' : '?' + query);
   try {
-    const response = await fetch(url, {
-      method: post ? 'POST' : 'GET',
-      headers: {
-        token,
-        Accept: 'application/json',
-        ...(post
-          ? { 'Content-Type': 'application/x-www-form-urlencoded' }
-          : {}),
-      },
-      ...(post ? { body: query } : {}),
-      signal: controller.signal,
-    });
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method,
+        headers: {
+          token,
+          Accept: 'application/json',
+          ...(form
+            ? { 'Content-Type': 'application/x-www-form-urlencoded' }
+            : {}),
+        },
+        ...(form ? { body: query } : {}),
+        signal: controller.signal,
+      });
+    } catch {
+      if (signal.aborted) throw Error('Cancelled');
+      throw Error(
+        'Could not reach Growatt in the selected region. Check your connection and try again.',
+      );
+    }
+    if (response.status === 429) throw rateLimit(response);
     if (response.status === 401 || response.status === 403)
       throw Error(
-        'Growatt declined access. Check the token and server region.',
+        'Growatt denied access. Check your owner token and the selected region.',
       );
-    if (response.status === 429)
-      throw Error('Growatt is limiting requests. Please try again later.');
+    let result: Json = {};
+    try {
+      result = object(await response.json());
+    } catch {
+      if (controller.signal.aborted)
+        throw Error('Growatt request interrupted.');
+      if (response.ok) throw Error('Growatt returned an unreadable response.');
+    }
+    const code = number(version === 'v4' ? result.code : result.error_code);
+    const errorCode = code ?? number(result.error_code ?? result.code);
+    if (errorCode !== null && errorCode !== 0) rejectCode(errorCode, response);
+    if (response.status === 404 || response.status === 405)
+      throw new UnsupportedRoute(
+        'This Growatt endpoint is unavailable in the selected region.',
+      );
     if (!response.ok)
       throw Error('Growatt is unavailable (HTTP ' + response.status + ').');
-    const result = object(await response.json());
-    const code = number(result.error_code);
-    if (code !== 0)
-      throw Error(
-        code === 10012
-          ? 'Growatt is limiting requests. Please try again later.'
-          : 'Growatt could not complete this request' +
-              (code === null
-                ? '.'
-                : ' (code ' + code + '). Check your token and region.'),
-      );
+    if (code !== 0) throw Error('Growatt returned an unreadable response.');
     return result;
   } finally {
     clearTimeout(timer);
@@ -137,7 +198,7 @@ async function list(
   }
 }
 
-export async function accountDevices(
+async function legacyDevices(
   region: Region,
   token: string,
   signal: AbortSignal,
@@ -165,14 +226,105 @@ export async function accountDevices(
         devices.set(serial, {
           serial,
           plant: text(plant.name) ?? 'Plant ' + id,
+          apiVersion: 'v1',
         });
     }
   }
-  if (!devices.size)
+  return [...devices.values()];
+}
+
+async function waitForNextPage(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) throw Error('Cancelled');
+  await new Promise<void>((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+      reject(Error('Cancelled'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, 5000);
+    signal.addEventListener('abort', abort);
+  });
+}
+
+function lastDevicePage(
+  data: Json,
+  page: number,
+  seen: number,
+  length: number,
+) {
+  if (!length) return true;
+  if (typeof data.lastPager === 'boolean') return data.lastPager;
+  const pages = number(data.pages);
+  if (pages !== null) return page >= pages;
+  const count = number(data.count);
+  if (count !== null) return seen >= count;
+  return length < (number(data.pageSize) ?? 100);
+}
+
+async function discoverDevices(
+  region: Region,
+  token: string,
+  signal: AbortSignal,
+): Promise<CloudDevice[]> {
+  const devices = new Map<string, CloudDevice>();
+  let seen = 0;
+  for (let page = 1; page <= 100; page++) {
+    let result: Json;
+    try {
+      result = await request(
+        region,
+        token,
+        'new-api/queryDeviceList',
+        { page: String(page) },
+        signal,
+        'v4',
+        'POST',
+      );
+    } catch (err) {
+      if (err instanceof UnsupportedRoute && page === 1 && !signal.aborted)
+        return legacyDevices(region, token, signal);
+      throw err;
+    }
+    const data = object(result.data);
+    if (!Array.isArray(data.data))
+      throw Error('Growatt returned an unreadable device list.');
+    const rows = data.data;
+    for (const entry of rows) {
+      const device = object(entry),
+        serial = text(device.deviceSn);
+      if (
+        device.deviceType === 'min' &&
+        serial &&
+        /^[A-Za-z0-9]{10}$/.test(serial)
+      )
+        devices.set(serial, {
+          serial,
+          plant: text(device.plantName) ?? '',
+          apiVersion: 'v4',
+        });
+    }
+    seen += rows.length;
+    if (lastDevicePage(data, page, seen, rows.length))
+      return [...devices.values()];
+    if (page < 100) await waitForNextPage(signal);
+  }
+  throw Error('Growatt returned too many devices for this personal monitor.');
+}
+
+export async function accountDevices(
+  region: Region,
+  token: string,
+  signal: AbortSignal,
+): Promise<CloudDevice[]> {
+  const devices = await discoverDevices(region, token, signal);
+  if (!devices.length)
     throw Error(
       'This account has no TL-X/MOD-family inverter in the selected region. Check the account owner and token in ShinePhone.',
     );
-  return [...devices.values()];
+  return devices;
 }
 
 function checkSerial(record: Json, serial: string) {
@@ -193,12 +345,17 @@ export function decodeCloudReading(
   checkSerial(data, serial);
   if (!Object.keys(data).length)
     throw Error('Growatt has no readings for this inverter yet.');
-  const plantTime = text(data.time);
+  const local = text(data.time);
+  const plantTime = local && !/^\d+$/.test(local) ? local : null;
+  const calendar = number(data.calendar ?? data.time);
+  const epoch =
+    calendar !== null && /^\d{13}$/.test(String(calendar)) ? calendar : NaN;
   const zoned =
     plantTime && /(?:Z|[+-]\d\d:\d\d)$/i.test(plantTime)
       ? Date.parse(plantTime)
       : NaN;
-  const at = Number.isFinite(zoned) ? new Date(zoned).toISOString() : null;
+  const instant = Number.isFinite(epoch) ? epoch : zoned;
+  const at = Number.isFinite(instant) ? new Date(instant).toISOString() : null;
   const groups: DeviceGroup[] = [];
   type Field = [string, string, string];
   const group = (id: string, title: string, fields: Field[]) => {
@@ -258,15 +415,39 @@ export async function cloudReading(
   token: string,
   serial: string,
   signal: AbortSignal,
+  version: ApiVersion = 'v1',
 ) {
-  const reply = await request(
-    region,
-    token,
-    'device/tlx/tlx_last_data',
-    { tlx_sn: serial },
-    signal,
-    true,
-  );
+  let reply: Json;
+  if (version === 'v4') {
+    const result = await request(
+      region,
+      token,
+      'new-api/queryLastData',
+      { deviceSn: serial, deviceType: 'min' },
+      signal,
+      'v4',
+      'POST',
+    );
+    const rows = object(result.data).min;
+    if (!Array.isArray(rows))
+      throw Error('Growatt returned an unreadable inverter reading.');
+    const selected = rows
+      .map(object)
+      .find(row => row.serialNum === serial || row.deviceSn === serial);
+    if (!selected)
+      throw Error('Growatt has no readings for the selected inverter.');
+    reply = { data: selected };
+  } else {
+    reply = await request(
+      region,
+      token,
+      'device/tlx/tlx_last_data',
+      { tlx_sn: serial },
+      signal,
+      'v1',
+      'POST',
+    );
+  }
   const sample = decodeCloudReading(reply, serial, new Date().toISOString());
   // Growatt supplies the plant-local calendar time. Traveling phones can be in a different time zone.
   const day = sample.plantTime?.match(/^\d{4}-\d{2}-\d{2}/)?.[0];
@@ -281,7 +462,8 @@ export async function cloudReading(
         'device/tlx/alarm_data',
         { tlx_sn: serial, date: day, page: String(page), perpage: '100' },
         signal,
-        true,
+        'v1',
+        'POST',
       );
       const data = object(response.data);
       checkSerial(data, serial);
@@ -310,6 +492,7 @@ export async function cloudReading(
     sample.alarms = rows;
   } catch (err) {
     if (signal.aborted) throw err;
+    if (err instanceof GrowattRateLimitError) sample.alarmRetryAt = err.retryAt;
     sample.alarmError =
       err instanceof Error
         ? err.message

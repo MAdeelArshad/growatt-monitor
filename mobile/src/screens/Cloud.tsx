@@ -46,7 +46,8 @@ const regions: Record<Region, string> = {
 };
 
 export function Account() {
-  const { authenticate, select, devices, restoreError } = useCloud();
+  const { authenticate, select, devices, restoreError, loginRetryAt } =
+    useCloud();
   const [region, setRegion] = useState<Region>('global');
   const [token, setToken] = useState('');
   const [search, setSearch] = useState('');
@@ -60,7 +61,7 @@ export function Account() {
     device.serial.toUpperCase().includes(search.trim().toUpperCase()),
   );
   async function authorize() {
-    if (busy) return;
+    if (busy || loginRetryAt) return;
     if (!token.trim()) {
       setError('Enter the API token from your Growatt account.');
       return;
@@ -195,6 +196,10 @@ export function Account() {
               style={s.field}
             />
             <Text style={s.h3}>Growatt server</Text>
+            <Text style={s.small}>
+              Use the region of your Growatt sign-in page. For
+              server.growatt.com or openapi.growatt.com, choose Global.
+            </Text>
             <View style={a.regions}>
               {(Object.keys(regions) as Region[]).map(key => (
                 <Pressable
@@ -222,8 +227,14 @@ export function Account() {
             <Action
               title={busy ? 'Checking account…' : 'Find my inverters'}
               onPress={authorize}
-              disabled={busy}
+              disabled={busy || !!loginRetryAt}
             />
+            {loginRetryAt && (
+              <Note>
+                Growatt is limiting requests. You can try again after{' '}
+                {new Date(loginRetryAt).toLocaleString()}.
+              </Note>
+            )}
             <Action
               title="Sign in on Growatt to get a token"
               secondary
@@ -253,7 +264,7 @@ export function Account() {
             )}
           </View>
         )}
-        {!!error && <Note error>{error}</Note>}
+        {!!error && !loginRetryAt && <Note error>{error}</Note>}
       </ScrollView>
     </KeyboardAvoidingView>
   );

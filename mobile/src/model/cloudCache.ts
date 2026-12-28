@@ -9,6 +9,7 @@ function database(): Promise<DB> {
   initialized = db.transaction(async tx => {
     await tx.execute(`CREATE TABLE IF NOT EXISTS observations (
       region TEXT NOT NULL, serial TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(region, serial))`);
+    await tx.execute('CREATE TABLE IF NOT EXISTS request_limits (scope TEXT PRIMARY KEY, retry_at INTEGER NOT NULL)');
   }).then(() => db).catch(error => {
     initialized = undefined;
     throw error;
@@ -36,4 +37,22 @@ export async function writeCloudCache(region: string, serial: string, payload: s
 export async function clearCloudCache(): Promise<void> {
   const db = await database();
   await db.transaction(async tx => { await tx.execute('DELETE FROM observations'); });
+}
+
+export async function readRetryAfter(scope: string): Promise<number> {
+  const db = await database();
+  let retryAt = 0;
+  await db.transaction(async tx => {
+    const {rows} = await tx.execute('SELECT retry_at FROM request_limits WHERE scope = ?', [scope]);
+    if (rows.length) retryAt = Number(rows[0].retry_at);
+  });
+  return retryAt;
+}
+
+export async function saveRetryAfter(scope: string, retryAt: number) {
+  const db = await database();
+  await db.transaction(async tx => {
+    await tx.execute(`INSERT INTO request_limits(scope, retry_at) VALUES (?, ?)
+      ON CONFLICT(scope) DO UPDATE SET retry_at = MAX(retry_at, excluded.retry_at)`, [scope, retryAt]);
+  });
 }

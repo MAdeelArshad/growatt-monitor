@@ -82,6 +82,7 @@ function remote(): ReturnType<typeof useGrowattCloud> {
     cloud: null,
     cloudError: null,
     restoreError: null,
+    loginRetryAt: null,
   };
 }
 let tree: ReactTestRenderer;

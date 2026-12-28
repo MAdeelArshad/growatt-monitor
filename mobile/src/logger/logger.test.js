@@ -3,7 +3,7 @@ import {EventEmitter} from 'events';
 import NetInfo from '@react-native-community/netinfo';
 import TcpSocket from 'react-native-tcp-socket';
 import {PermissionsAndroid, Platform} from 'react-native';
-import {discover, monitor, verify} from './index';
+import {discover, monitor, preparePairing, verify} from './index';
 import {candidates, checkHost, wifiSubnet} from './network';
 
 jest.mock('@react-native-community/netinfo', () => ({configure: jest.fn(), refresh: jest.fn()}));
@@ -144,15 +144,29 @@ test('rejects an invalid nameplate serial before asking for network access', asy
   expect(TcpSocket.Socket).not.toHaveBeenCalled();
 });
 
-test('requests the Android LAN permission before opening sockets on API 37', async () => {
+test('only explicit pairing requests the Android LAN permission on API 37', async () => {
   Platform.OS = 'android';
   Platform.Version = 37;
+  const signal = new AbortController().signal;
+  const onPrompt = jest.fn();
   PermissionsAndroid.check.mockResolvedValue(false);
   PermissionsAndroid.request.mockResolvedValue('denied');
-  await expect(verify(host, serial, new AbortController().signal)).rejects.toMatchObject({name: 'LocalNetworkPermission'});
+  await expect(preparePairing(serial, signal, onPrompt)).rejects.toMatchObject({name: 'LocalNetworkPermission'});
+  expect(onPrompt).toHaveBeenCalledTimes(1);
   expect(PermissionsAndroid.request).toHaveBeenCalledWith('android.permission.ACCESS_LOCAL_NETWORK');
-  expect(TcpSocket.Socket).not.toHaveBeenCalled();
   PermissionsAndroid.request.mockClear();
+  await expect(verify(host, serial, signal)).rejects.toMatchObject({name: 'LocalNetworkPermission'});
+  await expect(discover(serial, signal, jest.fn())).rejects.toMatchObject({name: 'LocalNetworkPermission'});
+  const reconnect = new AbortController();
+  await monitor({host, serial}, reconnect.signal, async update => {
+    if (update.status === 'stale') reconnect.abort();
+  });
+  expect(TcpSocket.Socket).not.toHaveBeenCalled();
+  expect(PermissionsAndroid.request).not.toHaveBeenCalled();
+  PermissionsAndroid.check.mockResolvedValue(true);
+  onPrompt.mockClear();
+  await preparePairing(serial, signal, onPrompt);
+  expect(onPrompt).not.toHaveBeenCalled();
   Platform.Version = 36;
   simulatedLogger(({socket, frame}) => socket.emit('data', frame));
   await expect(verify(host, serial, new AbortController().signal)).resolves.toEqual({host, serial});
