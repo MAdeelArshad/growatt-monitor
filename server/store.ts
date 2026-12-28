@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { PanelCounts } from './panel-counts';
 import { blocks, measurementGroup } from './measurements';
 import type { Codes, DeviceGroup, Energy, MeasurementId, Observation, FaultEvent, HistoryPoint, HistoryRange, PendingEntry, Sample } from './types';
 
@@ -55,6 +56,15 @@ export class Store {
 
   private setMeta(key: string, value: string): void {
     this.db.prepare('INSERT OR REPLACE INTO metadata(name, value) VALUES (?, ?)').run(key, value);
+  }
+
+  panelCounts(): PanelCounts {
+    const value = this.meta('solarPanelCounts');
+    return value ? JSON.parse(value) as PanelCounts : {pv1: null, pv2: null};
+  }
+
+  savePanelCounts(counts: PanelCounts): void {
+    this.setMeta('solarPanelCounts', JSON.stringify({pv1: counts.pv1, pv2: counts.pv2}));
   }
 
   private enqueue(kind: PendingEntry['kind'], key: string, payload: PendingEntry['payload']): void {

@@ -1,11 +1,12 @@
 import { createContext, useCallback, useEffect, useState } from 'react';
+import type { PanelCounts } from '../server/panel-counts';
 import type { DeviceGroup, HistoryPoint, HistoryRange, Sample } from '../server/types';
 import { rangeStart, toPoints, type Point } from './plot';
 
-export interface DeviceData { groups: DeviceGroup[] }
-export const DeviceDataContext = createContext<{data: DeviceData | null; error: boolean}>({data: null, error: false});
+export interface DeviceData { groups: DeviceGroup[]; panelCounts?: PanelCounts }
+export const DeviceDataContext = createContext<{data: DeviceData | null; error: boolean; refresh: () => void}>({data: null, error: false, refresh: () => {}});
 
-function usePoll<T>(path: string, interval: number, onData: (data: T) => void, onFailure: () => void) {
+function usePoll<T>(path: string, interval: number, onData: (data: T) => void, onFailure: () => void, revision = 0) {
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -26,7 +27,7 @@ function usePoll<T>(path: string, interval: number, onData: (data: T) => void, o
     }
     void poll();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [path, interval, onData, onFailure]);
+  }, [path, interval, onData, onFailure, revision]);
 }
 
 export function useResource<T>(path: string, interval: number) {
@@ -34,8 +35,10 @@ export function useResource<T>(path: string, interval: number) {
   const [error, setError] = useState(false);
   const receive = useCallback((data: T) => { setData(data); setError(false); }, []);
   const fail = useCallback(() => setError(true), []);
-  usePoll(path, interval, receive, fail);
-  return {data, error};
+  const [revision,setRevision] = useState(0);
+  const refresh = useCallback(() => setRevision(previous => previous + 1), []);
+  usePoll(path, interval, receive, fail, revision);
+  return {data, error, refresh};
 }
 
 // The chart is keyed by range. An in-flight history read can complete after a newer

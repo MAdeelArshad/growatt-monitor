@@ -25,9 +25,11 @@ Open [the local dashboard](http://127.0.0.1:4173). Closing the browser leaves co
 
 AC production and PV input are in watts in the API. The dashboard displays power in kW and energy in kWh. Main power reads start about three seconds apart. Current fault/warning codes and daily energy have independent observation times. Lost communication leaves a gap in the chart. A subsequent confirmed clear state closes an event. The fault timeline begins with local collection.
 
+In **Solar inputs**, choose **Set counts** and enter the number of panels connected to PV1 and PV2. The monitor saves the counts in SQLite on this Mac. Each row shows measured string power and the calculated average watts per connected panel. An unknown count leaves that average blank. Use **Edit counts** when the array changes.
+
 Select the solar panels, inverter or grid tower in the power-flow diagram to inspect the corresponding local readings. The inverter picture comes from [Growatt’s MOD 10–15KTL3-X datasheet](https://cdn.perthsolarwarehouse.com.au/wp-uploads/2023/09/Growatt-MOD_1015KTL3-X_Datasheet_202111.pdf).
 
-The Device details page groups the two PV inputs, the three AC phases, energy and runtime counters, temperatures, diagnostics, equipment identity and nameplate ratings. Each set of measurements has its own observation time. The fault history preserves the original main code and subcode. Descriptions use the model's [installation and operation manual, section 13](https://device.report/manuals/growatt-mod-10k-15ktl3x-inverter-installation-manual-go-solar-australia). An unmapped code stays visible with its original number. The logger signal strength and faults from before local monitoring began have no verified local source on this installation.
+The Device details page groups the two PV inputs, the three AC phases, energy and runtime counters, temperatures, diagnostics, equipment identity and nameplate ratings. Each set of measurements has its own observation time. On phones, Solar inputs starts expanded. Tap a section heading to open or close it. The browser remembers each choice on that device. The fault history preserves the original main code and subcode. Descriptions use the model's [installation and operation manual, section 13](https://device.report/manuals/growatt-mod-10k-15ktl3x-inverter-installation-manual-go-solar-australia). An unmapped code stays visible with its original number. The logger signal strength and faults from before local monitoring began have no verified local source on this installation.
 
 Growatt lists the ShineWiFi-X as a supported logger for the MOD family. The [inverter product page](https://en.growatt.com/products/mod-3-15ktl3-x-x2%28pro%29), [logger datasheet directory](https://en.growatt.com/support/download/datasheet?keyword=ShineWiFi-x), and [Modbus register reference, version 1.24](https://www.amosplanet.org/wp-content/uploads/2023/06/Growatt-Inverter-Modbus-RTU-Protocol_II-V1_24-English.pdf) document the hardware and protocol. The three-second cadence was measured on this installation.
 
@@ -51,6 +53,7 @@ npm run build
 ```
 
 - `GET /api/overview` returns the latest local sample, collector state, active events and cloud sync status.
-- `GET /api/device` returns the latest independently timestamped measurement groups and local equipment information.
+- `GET /api/device` returns the latest independently timestamped measurement groups, panel counts and local equipment information.
+- `PUT /api/device/panel-counts` stores the two installation counts locally. Each of `pv1` and `pv2` accepts a positive integer or `null` for unknown.
 - `GET /api/history?range=15m` returns timestamped AC readings. Other ranges are `1h` and `today`.
 - `GET /api/faults` returns locally observed fault and warning events.

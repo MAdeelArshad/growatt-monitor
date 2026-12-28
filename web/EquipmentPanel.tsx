@@ -42,13 +42,14 @@ function EquipmentSection({section, group, delayed}: {section:Section; group?:De
     ? section.fields.map(label => group?.rows.find(row => row.label === label) ?? {label,value:null})
     : group?.rows ?? [];
   const at = group?.at;
+  const readings = group ?? (section.id === 'solar' ? {id:'solar',title:'Solar inputs',at:null,rows:[]} : undefined);
   return <section className="equipment-section">
     <div className="equipment-section-head">
       <h3>{section.title}</h3>
       {at && <MeasurementTime at={at} freshness={section.freshness} delayed={delayed}/>}
     </div>
-    {!group || !rows.length ? <p className="equipment-wait">Awaiting measurements.</p>
-      : <GroupReadings group={{...group, rows}}/>}
+    {!readings || (!rows.length && section.id !== 'solar') ? <p className="equipment-wait">Awaiting measurements.</p>
+      : <GroupReadings group={{...readings, rows}}/>}
   </section>;
 }
 

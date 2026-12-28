@@ -1,7 +1,8 @@
 import React, { useContext, useState } from 'react';
-import { Activity, Cable, CircuitBoard, Clock3, Cpu, Gauge, Info, Radio, ShieldCheck, Sun, Thermometer, Zap } from 'lucide-react';
+import { Activity, Cable, ChevronDown, CircuitBoard, Clock3, Cpu, Gauge, Info, Radio, ShieldCheck, Sun, Thermometer, Zap } from 'lucide-react';
 import { DeviceDataContext } from './data';
 import { observed } from './format';
+import { useReportSections } from './useReportSections';
 import { GroupReadings, Rows } from './DeviceReadings';
 import './device.css';
 
@@ -18,8 +19,12 @@ const order = ['solar','grid','output','energy','inverter','protection','diagnos
 export function DeviceDetails({now}: {now:number}) {
   const {data,error} = useContext(DeviceDataContext);
   const [filter,setFilter] = useState<Filter>('All');
+  const sections = useReportSections();
   const nameplate = (filter === 'All' || filter === 'Equipment') && data?.groups.find(group => group.id === 'nameplate');
-  const groups = (data?.groups ?? []).filter(g => g.id !== 'nameplate' && (filter === 'All' || categories[g.id] === filter))
+  const available = data?.groups ?? [];
+  const reported = data && !available.some(group => group.id === 'solar')
+    ? [...available, {id:'solar',title:'Solar inputs',at:null,rows:[]}] : available;
+  const groups = reported.filter(g => g.id !== 'nameplate' && (filter === 'All' || categories[g.id] === filter))
     .sort((a,b) => (order.includes(a.id) ? order.indexOf(a.id) : 100) - (order.includes(b.id) ? order.indexOf(b.id) : 100));
   return <div className="device-view">
     <div className="device-filters" role="group" aria-label="Filter device details">{filters.map(name => <button key={name}
@@ -29,14 +34,24 @@ export function DeviceDetails({now}: {now:number}) {
     {data && !groups.length && !nameplate && <p className="fetch-note">Waiting for measurements in this group.</p>}
     <div className="detail-grid">{groups.map(group => {
       const Icon = icons[group.id as keyof typeof icons] ?? Activity;
+      const open = !sections.mobile || sections.expanded(group.id);
+      const bodyId = 'report-readings-' + group.id;
       return <section className="card detail-card" key={group.id} aria-label={group.title}>
-        <div className="detail-heading"><span className="detail-icon"><Icon size={18}/></span><h2>{group.title}</h2></div>
-        {group.at && <p className="group-time"><Clock3 size={13}/>Observed {observed(group.at,now,true)}</p>}
-        <GroupReadings group={group}/>
+        <header className="report-group-header">
+          <div className="detail-heading"><span className="detail-icon"><Icon size={18} aria-hidden="true"/></span><h2>{group.title}</h2></div>
+          {group.at && <p className="group-time"><Clock3 size={13}/>Observed <time dateTime={group.at}>{observed(group.at,now,true)}</time></p>}
+          {sections.mobile && <button className="report-toggle" type="button" aria-expanded={open} aria-controls={bodyId}
+            aria-label={(open ? 'Collapse ' : 'Expand ') + group.title} onClick={() => sections.toggle(group.id)}>
+            <ChevronDown size={20} aria-hidden="true"/></button>}
+        </header>
+        <div id={bodyId} hidden={!open}><GroupReadings group={group}/></div>
       </section>;
     })}</div>
-    {nameplate && <details className="card plate-card">
-      <summary><span><Cpu size={18}/>{nameplate.title}</span><span className="plate-toggle" aria-hidden="true">⌄</span></summary>
+    {nameplate && <details key={sections.mobile ? 'mobile-plate' : 'desktop-plate'} className="card plate-card"
+      open={sections.mobile ? sections.expanded('nameplate') : undefined}>
+      <summary onClick={event => {
+        if (sections.mobile) { event.preventDefault(); sections.toggle('nameplate'); }
+      }}><span><Cpu size={18}/>{nameplate.title}</span><span className="plate-toggle" aria-hidden="true">⌄</span></summary>
       <p>{nameplate.source}</p><Rows rows={nameplate.rows}/>
     </details>}
   </div>;

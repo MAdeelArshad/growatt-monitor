@@ -2,13 +2,14 @@ import 'reflect-metadata';
 import { createReadStream, existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join, resolve } from 'node:path';
-import { BadRequestException, Controller, Get, Header, Module, NotFoundException, Query, StreamableFile } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, Headers, Module, NotFoundException, Put, Query, StreamableFile } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { CloudSync } from './cloud';
 import { Collector, Device } from './device';
 import { Store } from './store';
 import { nameplate } from './nameplate';
+import { isPanelCounts, type PanelCounts } from './panel-counts';
 import type { DeviceGroup, FaultEvent, HistoryPoint, Overview, SyncStatus } from './types';
 
 export async function createMonitorApp(
@@ -40,7 +41,17 @@ export async function createMonitorApp(
 
     @Get('device')
     @Header('Cache-Control', 'no-store')
-    device(): {groups: DeviceGroup[]} { return {groups: [...collector.deviceGroups(), nameplate]}; }
+    device(): {groups: DeviceGroup[]; panelCounts: PanelCounts} {
+      return {groups: [...collector.deviceGroups(), nameplate], panelCounts: store.panelCounts()};
+    }
+
+    @Put('device/panel-counts')
+    setPanelCounts(@Body() body: unknown, @Headers('origin') origin?: string, @Headers('host') host?: string): PanelCounts {
+      if (origin && origin !== 'http://' + host) throw new ForbiddenException();
+      if (!isPanelCounts(body)) throw new BadRequestException('Enter a positive whole number or leave the input blank.');
+      store.savePanelCounts(body);
+      return store.panelCounts();
+    }
 
     @Get('faults')
     @Header('Cache-Control', 'no-store')

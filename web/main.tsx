@@ -66,7 +66,7 @@ function App() {
       </nav>
       <span key={fresh ? sample?.at : 'waiting'} className={'connection-badge ' + (fresh ? 'green reading-pulse' : connecting ? 'neutral' : 'amber')}><Icon size={15}/>{summary}</span>
     </div></header>
-    <main key={view} id="content" className="page view-enter">
+    <main key={view} id="content" className={'page view-enter' + (view === 'device' ? ' device-report' : '')}>
       <div className="page-heading">
         <div><h1 tabIndex={-1} ref={heading}>{titles[view]}</h1>
           <p className="page-date"><CalendarDays size={15}/>{longDate.format(now)}</p></div>
