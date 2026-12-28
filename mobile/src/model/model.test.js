@@ -401,3 +401,48 @@ test('changing the selected serial cancels a grant that is waiting for foregroun
     expect(model.snapshot().progress).toBeNull();
   } finally { close(); }
 });
+
+test('cloud-only setup choice and PV counts persist separately for each inverter', async () => {
+  const db = database();
+  const store = new MonitorStore(db);
+  await store.initialize();
+  const network = { monitor: jest.fn(), discover: jest.fn(), verify: jest.fn(), preparePairing: jest.fn() };
+  const model = new MonitorController(() => store, network);
+  try {
+    model.setAccountSerial(first.serial);
+    model.setForeground(true);
+    await turn();
+    expect(model.snapshot().loggerSetup).toBe('offer');
+    await model.deferLoggerSetup();
+    await model.saveCounts({pv1: 7, pv2: 5});
+    model.toggleSection('grid');
+    await turn();
+    expect(model.snapshot()).toMatchObject({loggerSetup:'done', counts:{pv1:7,pv2:5}, expanded:{grid:true}});
+    model.setAccountSerial(second.serial);
+    await turn();
+    expect(model.snapshot()).toMatchObject({loggerSetup:'offer', counts:{pv1:null,pv2:null}});
+    expect(model.snapshot().expanded.grid).not.toBe(true);
+    model.setAccountSerial(first.serial);
+    await turn();
+    expect(model.snapshot()).toMatchObject({loggerSetup:'done', counts:{pv1:7,pv2:5}, expanded:{grid:true}});
+    expect(network.monitor).not.toHaveBeenCalled();
+  } finally { model.setForeground(false); db.close(); }
+});
+
+test('changing the logger address preserves the last verified target until its replacement matches', async () => {
+  const {model, network, grant, close} = permissionFixture();
+  try {
+    await turn();
+    grant();
+    await model.connect(first);
+    const replacement = {...first, host: '192.0.2.3'};
+    network.verify.mockRejectedValueOnce(Object.assign(new Error('Different inverter'), {name:'IdentityMismatch'}));
+    await expect(model.connect(replacement)).rejects.toThrow('Different inverter');
+    expect(model.snapshot().target).toEqual(first);
+    await model.scan(first.serial);
+    expect(network.discover.mock.lastCall[3]).toBe(first.host);
+    await model.connect(replacement);
+    expect(model.snapshot().target).toEqual(replacement);
+    expect(model.snapshot().loggerSetup).toBe('done');
+  } finally { close(); }
+});

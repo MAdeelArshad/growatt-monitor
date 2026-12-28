@@ -15,13 +15,19 @@ import {
 import type { Target } from '../model/useMonitor';
 import { Action, Brand, Icon, Note, palette, s, useData } from './ui';
 
-export function EquipmentPlate() {
+function EquipmentPlate({ serial }: { serial: string }) {
   return (
     <View style={p.plate}>
       <View style={p.plateCopy}>
-        <Text style={p.make}>Growatt</Text>
-        <Text style={p.model}>MOD{'\n'}10KTL3-X</Text>
-        <Text style={p.logger}>ShineWiFi-X logger</Text>
+        <Text style={p.make}>Growatt · ShineWiFi-X</Text>
+        <Text style={p.model}>MOD 10KTL3-X</Text>
+        <Text
+          selectable
+          accessibilityLabel={'Inverter serial number ' + serial}
+          style={p.logger}
+        >
+          {serial}
+        </Text>
       </View>
       <Image
         accessible={false}
@@ -37,9 +43,13 @@ export function Pairing({
   serial,
   onDone,
   onClose,
+  onDefer,
+  editAddress = false,
 }: {
   serial: string;
-  onDone: () => void;
+  onDone?: () => void;
+  onDefer?: () => Promise<void>;
+  editAddress?: boolean;
   onClose?: () => void;
 }) {
   const { target, ready, scan, connect, cancelScan, progress, status } =
@@ -47,7 +57,7 @@ export function Pairing({
   const [host, setHost] = useState(
     target?.serial === serial ? target.host : '',
   );
-  const [manual, setManual] = useState(false);
+  const [manual, setManual] = useState(editAddress);
   const [matches, setMatches] = useState<Target[]>([]);
   const [busy, setBusy] = useState<'search' | 'connect' | null>(null);
   const [error, setError] = useState('');
@@ -75,6 +85,12 @@ export function Pairing({
       const results = await scan(serial.trim());
       if (id !== task.current) return;
       const verified = results.filter(result => result.serial === serial);
+      if (verified.length === 1) {
+        setBusy('connect');
+        await connect(verified[0]);
+        if (id === task.current) onDone?.();
+        return;
+      }
       setMatches(verified);
       if (!verified.length)
         setMessage(
@@ -108,7 +124,7 @@ export function Pairing({
     setMessage('');
     try {
       await connect(candidate);
-      if (id === task.current) onDone();
+      if (id === task.current) onDone?.();
     } catch (err) {
       if (id === task.current)
         setError(
@@ -148,25 +164,17 @@ export function Pairing({
             </Pressable>
           )}
         </View>
-        <EquipmentPlate />
         <View style={s.titleSpace}>
           <Text accessibilityRole="header" style={s.title}>
-            Connect your inverter
+            {editAddress ? 'Update logger IP' : 'Set up local Wi-Fi'}
           </Text>
           <Text style={s.body}>
-            Join the same Wi-Fi as your ShineWiFi-X logger. Check that the
-            selected inverter serial matches its equipment label.
+            Join your home Wi-Fi to read directly from the logger. Away from
+            home, your phone uses Growatt Cloud.
           </Text>
         </View>
+        <EquipmentPlate serial={serial} />
         <View style={s.card}>
-          <Text style={s.h3}>Inverter serial number</Text>
-          <Text
-            selectable
-            accessibilityLabel={'Inverter serial number ' + serial}
-            style={p.serial}
-          >
-            {serial}
-          </Text>
           <Action
             title={busy === 'search' ? 'Searching Wi-Fi…' : 'Find on Wi-Fi'}
             disabled={!ready || !!busy}
@@ -177,7 +185,7 @@ export function Pairing({
               <View style={s.inline}>
                 <ActivityIndicator color={palette.blue} />
                 <Text style={s.body}>
-                  {progress
+                  {progress && progress.total > 0
                     ? 'Checked ' +
                       progress.checked +
                       ' of ' +
@@ -230,7 +238,10 @@ export function Pairing({
             accessibilityRole="button"
             accessibilityLabel="Enter IP address manually"
             accessibilityState={{ expanded: manual }}
-            onPress={() => setManual(!manual)}
+            onPress={() => {
+              if (busy === 'search') stop();
+              setManual(!manual);
+            }}
             style={p.manual}
           >
             <Text style={[s.h3, s.grow]}>Enter IP address manually</Text>
@@ -271,32 +282,44 @@ export function Pairing({
             </>
           )}
         </View>
+        {onDefer && (
+          <Action
+            title="Use Growatt Cloud for now"
+            secondary
+            onPress={async () => {
+              task.current++;
+              cancelScan();
+              setBusy(null);
+              try {
+                await onDefer();
+              } catch {
+                setError(
+                  'Could not save your choice on this phone. Try again.',
+                );
+              }
+            }}
+          />
+        )}
       </ScrollView>
     </KeyboardAvoidingView>
   );
 }
 const p = StyleSheet.create({
   plate: {
-    backgroundColor: palette.navy,
-    borderRadius: 21,
+    backgroundColor: palette.wash,
+    borderRadius: 15,
+    borderWidth: 1,
+    borderColor: palette.line,
     flexDirection: 'row',
-    padding: 22,
+    padding: 16,
     alignItems: 'center',
-    minHeight: 178,
     gap: 12,
   },
-  plateCopy: { flex: 1, gap: 5 },
-  make: { fontSize: 15, color: palette.gold, fontWeight: '600' },
-  model: {
-    fontSize: 31,
-    fontWeight: '700',
-    lineHeight: 33,
-    letterSpacing: -0.9,
-    color: 'white',
-  },
-  logger: { fontSize: 14, color: '#d6e3ee', marginTop: 5 },
-  serial: { fontSize: 20, fontWeight: '600', color: palette.ink },
-  inverter: { width: '37%', height: 147 },
+  plateCopy: { flex: 1, gap: 3 },
+  make: { fontSize: 13, color: palette.muted, fontWeight: '600' },
+  model: { fontSize: 22, fontWeight: '700', color: palette.ink },
+  logger: { fontSize: 14, color: palette.ink },
+  inverter: { width: 68, height: 68 },
   manual: { minHeight: 45, flexDirection: 'row', alignItems: 'center', gap: 8 },
   match: {
     padding: 12,

@@ -87,8 +87,8 @@ android {
         applicationId "com.madeelarshad.growattmonitor"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 3
-        versionName "1.0.2"
+        versionCode 4
+        versionName "1.0.3"
     }
     signingConfigs {
         if (keyFile.isFile()) {

@@ -1,9 +1,8 @@
-import {Platform} from 'react-native';
 import {
   connectionGroup, detailIntervals, identityGroup, measurementGroup, type DetailId,
 } from '../../../server/measurements';
 import type {Codes, Connection, DeviceGroup, Energy, Sample} from '../../../server/types';
-import {candidates, checkActive, checkHost, checkPermission, checkSerial, currentWifi, nowMs, pause} from './network';
+import {candidates, checkActive, checkHost, checkPermission, checkSerial, currentWifi, nowMs, onSubnet, pause} from './network';
 import {LoggerSession, type Target} from './session';
 
 export type {Target};
@@ -25,65 +24,98 @@ export async function verify(host: string, serial: string, signal: AbortSignal):
   checkSerial(serial);
   await checkPermission(signal);
   const target = {host, serial};
-  const session = await LoggerSession.open(target, await currentWifi(signal), signal);
-  session.close();
+  const open = async () => LoggerSession.open(target, await currentWifi(signal), signal);
+  try {
+    (await open()).close();
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== 'IdentityUnavailable') throw error;
+    await pause(250, signal);
+    (await open()).close();
+  }
   checkActive(signal);
   return target;
 }
 
 export async function discover(
   serial: string, signal: AbortSignal, onProgress: (checked: number, total: number) => void,
+  preferredHost?: string,
 ): Promise<Target[]> {
   checkSerial(serial);
   await checkPermission(signal);
   const network = await currentWifi(signal);
-  const hosts = candidates(network);
-  // The Android native client has two connection threads; iOS can run four.
-  const concurrency = Platform.OS === 'android' ? 2 : 4;
-  const timeout = Platform.OS === 'android' ? 650 : 1000;
+  const saved = preferredHost && onSubnet(preferredHost, network) ? preferredHost : undefined;
+  const hosts = candidates(network).filter(host => host !== saved);
+  const total = hosts.length + (saved ? 1 : 0);
+  const scan = new AbortController();
+  const stop = () => scan.abort();
+  signal.addEventListener('abort', stop);
+  const timer = setTimeout(stop, 22_000);
   let checked = 0;
-  onProgress(checked, hosts.length);
-  for (let offset = 0; offset < hosts.length; offset += concurrency) {
-    if (offset) {
-      const latest = await currentWifi(signal);
-      if (latest.address !== network.address || latest.first !== network.first || latest.last !== network.last) {
-        throw new Error('Wi-Fi changed during discovery. Search again on the logger’s network.');
+  let match: Target | undefined;
+  let mismatch = false;
+  const busy = new Set<string>();
+
+  async function probe(host: string, timeout: number) {
+    const target = {host, serial};
+    try {
+      const session = await LoggerSession.open(target, network, scan.signal, timeout);
+      session.close();
+      if (!scan.signal.aborted) {
+        match = target;
+        stop();
       }
-    }
-    const results = await Promise.allSettled(hosts.slice(offset, offset + concurrency).map(async host => {
-      const target = {host, serial};
-      try {
-        const session = await LoggerSession.open(target, network, signal, timeout);
-        session.close();
-        return target;
-      } catch (error) {
-        checkActive(signal);
-        if (error instanceof Error && error.name === 'LocalNetworkPermission') {
-          throw error;
-        }
-        return null;
-      } finally {
-        if (!signal.aborted) {
-          onProgress(++checked, hosts.length);
-        }
-      }
-    }));
-    checkActive(signal);
-    const matches: Target[] = [];
-    for (const result of results) {
-      if (result.status === 'rejected') {
-        throw result.reason;
-      }
-      if (result.value) {
-        matches.push(result.value);
-      }
-    }
-    // The nameplate serial identifies the requested unit. Further probes aren't needed.
-    if (matches.length) {
-      return matches;
+    } catch (error) {
+      if (scan.signal.aborted) return;
+      if (!(error instanceof Error)) throw error;
+      if (error.name === 'WifiChanged' || error.name === 'LocalNetworkPermission') throw error;
+      if (error.name === 'IdentityMismatch') mismatch = true;
+      if (error.name === 'IdentityUnavailable') busy.add(host);
     }
   }
-  return [];
+
+  async function recheckWifi() {
+    const latest = await currentWifi(signal);
+    if (latest.id !== network.id || latest.address !== network.address ||
+        latest.first !== network.first || latest.last !== network.last) {
+      throw new Error('Wi-Fi changed. Search again on the logger’s network.');
+    }
+  }
+
+  try {
+    checkActive(signal);
+    onProgress(checked, total);
+    if (saved) {
+      await probe(saved, 1500);
+      if (!signal.aborted) onProgress(++checked, total);
+    }
+    // iOS connects asynchronously. Android uses an equally bounded pool on the selected Wi-Fi network.
+    const width = 24;
+    for (let i = 0; i < hosts.length && !scan.signal.aborted; i += width) {
+      if (i || saved) await recheckWifi();
+      await Promise.all(hosts.slice(i, i + width).map(async host => {
+        await probe(host, 1000);
+        if (!scan.signal.aborted || match?.host === host) onProgress(++checked, total);
+      }));
+    }
+    // A single-client logger can accept the socket but delay its identity while another reader polls.
+    if (busy.size && !scan.signal.aborted) {
+      await recheckWifi();
+      await Promise.all([...busy].slice(0, width).map(host => probe(host, 1500)));
+    }
+    checkActive(signal);
+    if (match) return [match];
+    await recheckWifi();
+    if (busy.size) {
+      throw new Error('A device answered on port 502 but did not confirm the inverter serial. If another app is reading the logger, pause it and search again.');
+    }
+    if (mismatch) throw new Error('An inverter replied with a different serial. Check the inverter selected in your Growatt account.');
+    if (scan.signal.aborted) throw new Error('The Wi-Fi search timed out. Try the logger IP address shown in your router.');
+    throw new Error('No logger answered on port 502 in the phone’s Wi-Fi address block. Use the same non-guest Wi-Fi, allow local network access, or enter the logger IP from your router.');
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', stop);
+    stop();
+  }
 }
 
 const POWER_INTERVAL = 3000;
@@ -122,8 +154,7 @@ const emptyEnergy: Energy = {todayKwh: null, energyAt: null};
 export async function monitor(target: Target, signal: AbortSignal, onUpdate: (update: LoggerUpdate) => Promise<void>) {
   checkSerial(target.serial);
   const schedule = new Schedule();
-  let session: LoggerSession | undefined;
-  let localAddress: string | undefined;
+  let identifiedOn: string | undefined;
   let energy = emptyEnergy;
   try {
     if (!signal.aborted) {
@@ -133,18 +164,16 @@ export async function monitor(target: Target, signal: AbortSignal, onUpdate: (up
       const deadline = nowMs() + POWER_INTERVAL;
       const update: LoggerUpdate = {};
       const groups: DeviceGroup[] = [];
+      let session: LoggerSession | undefined;
       try {
         const network = await currentWifi(signal);
         checkHost(target.host, network);
-        if (session && network.address !== localAddress) {
-          session.close();
-          session = undefined;
-        }
-        if (!session) {
-          await checkPermission(signal);
-          session = await LoggerSession.open(target, network, signal);
-          localAddress = network.address;
+        await checkPermission(signal);
+        session = await LoggerSession.open(target, network, signal);
+        const interfaceKey = (network.id ?? '') + '/' + network.address;
+        if (identifiedOn !== interfaceKey) {
           groups.push(identityGroup(target.serial), connectionGroup(target.host));
+          identifiedOn = interfaceKey;
         }
         const {power, solar} = await session.power();
         const now = new Date();
@@ -176,18 +205,18 @@ export async function monitor(target: Target, signal: AbortSignal, onUpdate: (up
             }
           } catch (error) {
             schedule.retry(id, now.getTime());
-            session.close();
-            session = undefined;
             if (id === 'codes' || id === 'energy') {
               throw error;
             }
           }
         }
       } catch (error) {
-        session?.close();
-        session = undefined;
+        identifiedOn = undefined;
         update.status = error instanceof Error && error.name === 'IdentityMismatch' ? 'identity_mismatch' : 'stale';
         update.message = error instanceof Error ? error.message : 'Waiting to reconnect to the logger.';
+      } finally {
+        // ShineWiFi-X may answer just one client at a time. Release it before the idle interval.
+        session?.close();
       }
       if (signal.aborted) {
         break;
@@ -202,7 +231,5 @@ export async function monitor(target: Target, signal: AbortSignal, onUpdate: (up
     if (!signal.aborted) {
       throw error;
     }
-  } finally {
-    session?.close();
   }
 }

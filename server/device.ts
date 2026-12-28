@@ -249,11 +249,13 @@ export class Collector {
     } catch (error) {
       this.status = error instanceof IdentityMismatch ? 'identity_mismatch' : 'stale';
       this.message = error instanceof IdentityMismatch ? error.message : 'Waiting to reconnect to the logger.';
-      this.device.close();
       // Report storage errors as well as unexpected application failures locally.
       if (!(error instanceof Error) || !/logger|Modbus|identity/i.test(error.message)) {
         console.error('Collector could not save the observation:', error);
       }
+    } finally {
+      // A ShineWiFi-X can leave another reader waiting while this socket is idle.
+      this.device.close();
     }
   }
 

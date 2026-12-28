@@ -1,4 +1,6 @@
 import {Buffer} from 'buffer';
+import {Platform} from 'react-native';
+import {androidWifi} from './androidWifi';
 import TcpSocket from 'react-native-tcp-socket';
 import {
   blocks, decode, decodePower, equipmentBlocks, equipmentGroup, type EquipmentId,
@@ -12,14 +14,21 @@ export interface Target {
 }
 
 function networkError(error: Error) {
+  if ((error as Error & {code?: string}).code === 'WifiChanged') {
+    error.name = 'WifiChanged';
+    return error;
+  }
   if (/permission|denied|not permitted|EACCES|EPERM/i.test(error.message)) {
     return permissionError();
   }
   return new Error('Cannot reach the logger. Check its IP address, Wi-Fi connection and local network permission.');
 }
 
+let nextAndroidId = 0;
+
 export class LoggerSession {
-  private readonly socket = new TcpSocket.Socket();
+  private readonly androidId = Platform.OS === 'android' ? ++nextAndroidId : undefined;
+  private readonly socket = Platform.OS === 'android' ? undefined : new TcpSocket.Socket();
   private failure?: Error;
   private rejectPending?: (error: Error) => void;
   private receive?: (chunk: Uint8Array) => void;
@@ -28,6 +37,8 @@ export class LoggerSession {
   private readonly cancel = () => this.close(aborted());
 
   private constructor(private readonly signal: AbortSignal) {
+    signal.addEventListener('abort', this.cancel);
+    if (!this.socket) return;
     this.socket.allowHalfOpen = true;
     this.socket.on('error', error => this.close(networkError(error)));
     this.socket.on('end', () => this.close());
@@ -39,7 +50,6 @@ export class LoggerSession {
         this.receive(chunk);
       }
     });
-    signal.addEventListener('abort', this.cancel);
   }
 
   static async open(target: Target, network: WifiNetwork, signal: AbortSignal, timeout = 4000) {
@@ -48,20 +58,34 @@ export class LoggerSession {
     checkSerial(target.serial);
     const session = new LoggerSession(signal);
     try {
-      // Bind this socket to the verified interface address. The package's Android
-      // "interface" option also rebinds the entire process and caches network IDs.
       await session.waitFor<void>(timeout + 300, connected => {
-        session.socket.connect({
-          host: target.host, port: 502, localAddress: network.address, connectTimeout: timeout,
-        }, () => {
-          if (session.socket.localAddress !== network.address) {
-            session.close(new Error('The phone’s Wi-Fi address changed. Try again on the logger’s network.'));
+        const confirm = (actual?: string) => {
+          if (actual !== network.address) {
+            const error = new Error('Wi-Fi changed. Search again on the logger’s network.');
+            error.name = 'WifiChanged';
+            session.close(error);
             return;
           }
           connected();
-        });
+        };
+        if (session.androidId !== undefined && network.id) {
+          androidWifi.connect(session.androidId, network.id, network.address, target.host, timeout)
+            .then(confirm, error => session.close(networkError(error)));
+        } else if (session.socket) {
+          session.socket.connect({
+            host: target.host, port: 502, localAddress: network.address, connectTimeout: timeout,
+          }, () => confirm(session.socket?.localAddress));
+        } else {
+          throw new Error('Missing Wi-Fi connection.');
+        }
       });
-      const identity = await session.read(3, 23, 5);
+      let identity: Buffer;
+      try {
+        identity = await session.read(3, 23, 5);
+      } catch (error) {
+        if (error instanceof Error && error.name === 'Error') error.name = 'IdentityUnavailable';
+        throw error;
+      }
       if (!identity.equals(Buffer.from(target.serial, 'ascii'))) {
         const error = new Error('The responding inverter’s serial does not match the inverter label you entered.');
         error.name = 'IdentityMismatch';
@@ -87,7 +111,8 @@ export class LoggerSession {
   close(error = new Error('Logger connection closed.')) {
     if (!this.failure) {
       this.finish(error);
-      this.socket.destroy();
+      if (this.androidId !== undefined) androidWifi.close(this.androidId);
+      this.socket?.destroy();
     }
   }
 
@@ -116,6 +141,15 @@ export class LoggerSession {
         this.close(error instanceof Error ? networkError(error) : new Error('Logger connection failed.'));
       }
     });
+  }
+
+  private async readAndroid(id: number, request: Buffer) {
+    let chunk = await androidWifi.readChunk(id, request.toString('base64'));
+    while (this.receive && !this.failure) {
+      this.receive(Buffer.from(chunk, 'base64'));
+      if (!this.receive || this.failure) return;
+      chunk = await androidWifi.readChunk(id, null);
+    }
   }
 
   private async read(fn: 3 | 4, start: number, count: number, deadline = Infinity) {
@@ -163,7 +197,11 @@ export class LoggerSession {
         this.lastReply = nowMs();
         done(Buffer.from(frame.subarray(9)));
       };
-      this.socket.write(request);
+      if (this.androidId !== undefined) {
+        this.readAndroid(this.androidId, request).catch(error => this.close(networkError(error)));
+      } else {
+        this.socket?.write(request);
+      }
     });
   }
 

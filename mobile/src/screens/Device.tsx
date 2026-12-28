@@ -1,297 +1,103 @@
 import React, { useState } from 'react';
 import {
   FlatList,
-  Keyboard,
   KeyboardAvoidingView,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
-import type { DeviceGroup, PanelCounts } from '../model/useMonitor';
-import { averagePanelWatts, isPanelCounts } from '../../../server/panel-counts';
-import { energyFreshMs, powerFreshMs } from '../../../web/format';
+import type { DeviceGroup } from '../model/useMonitor';
 import {
-  Action,
-  Icon,
-  Note,
-  palette,
-  reading,
-  Row,
-  s,
-  Stamp,
-  useConnection,
-  useData,
-} from './ui';
+  energyFreshMs,
+  faultFreshMs,
+  observed,
+  powerFreshMs,
+  within,
+} from '../../../web/format';
+import { GroupReadings } from './DeviceReadings';
+import { TemperatureTiles } from './Overview';
+import { Icon, palette, s, useConnection, useData } from './ui';
 
 export type Equipment = 'solar' | 'inverter' | 'grid';
-const order = [
-  'solar',
-  'grid',
-  'output',
-  'energy',
-  'inverter',
-  'protection',
-  'diagnostics',
-  'codes',
-  'identity',
-  'equipment',
-  'equipment-type',
-  'equipment-address',
-  'connection',
-  'nameplate',
+const filters = ['All', 'Production', 'Diagnostics', 'Equipment'] as const;
+type Filter = (typeof filters)[number];
+type IconName = React.ComponentProps<typeof Icon>['name'];
+// Keeping category, icon and display order together gives every source the same report layout.
+const sections: ReadonlyArray<readonly [string, Filter, IconName]> = [
+  ['solar', 'Production', 'sun'],
+  ['grid', 'Production', 'grid'],
+  ['output', 'Production', 'pulse'],
+  ['energy', 'Production', 'calendar'],
+  ['inverter', 'Diagnostics', 'temperature'],
+  ['protection', 'Diagnostics', 'check'],
+  ['diagnostics', 'Diagnostics', 'pulse'],
+  ['codes', 'Diagnostics', 'device'],
+  ['identity', 'Equipment', 'device'],
+  ['equipment', 'Equipment', 'device'],
+  ['equipment-type', 'Equipment', 'device'],
+  ['equipment-address', 'Equipment', 'device'],
+  ['connection', 'Equipment', 'wifi'],
+  ['nameplate', 'Equipment', 'device'],
 ];
+const layout = new Map(
+  sections.map(([id, filter, icon], order) => [id, { filter, icon, order }]),
+);
 const titles: Record<Equipment, string> = {
   solar: 'Solar inputs',
   inverter: 'Inverter',
   grid: 'Three-phase grid',
 };
-const waiting = (id: Equipment): DeviceGroup => ({
-  id,
-  title: titles[id],
-  rows: [],
-  at: null,
-});
 const groupLife: Record<string, number> = {
   solar: powerFreshMs,
   output: powerFreshMs,
   grid: 45000,
-  codes: 32000,
+  codes: faultFreshMs,
   identity: 7200000,
   equipment: 7200000,
   'equipment-type': 7200000,
   'equipment-address': 7200000,
 };
-const category: Record<string, string> = {
-  solar: 'Production',
-  grid: 'Production',
-  output: 'Production',
-  energy: 'Production',
-  inverter: 'Diagnostics',
-  protection: 'Diagnostics',
-  diagnostics: 'Diagnostics',
-  codes: 'Diagnostics',
+const emptySolar: DeviceGroup = {
+  id: 'solar',
+  title: titles.solar,
+  at: null,
+  rows: [],
 };
-type CountsKey = keyof PanelCounts;
 
-function CountEditor() {
-  const { counts, saveCounts } = useData();
-  const [editing, setEditing] = useState(false);
-  const [values, setValues] = useState({ pv1: '', pv2: '' });
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState('');
-  const [error, setError] = useState('');
-  const begin = () => {
-    setValues({
-      pv1: counts.pv1?.toString() ?? '',
-      pv2: counts.pv2?.toString() ?? '',
-    });
-    setEditing(true);
-    setError('');
-    setMessage('');
+export interface DeviceReportData {
+  groups: DeviceGroup[];
+  source: string;
+  groupTime: (group: DeviceGroup) => string | null;
+  cloud?: boolean;
+  notice?: React.ReactNode;
+}
+
+function useLocalReport(): DeviceReportData {
+  const { groups, target } = useData();
+  const { now, live } = useConnection();
+  return {
+    groups,
+    source: target ? 'Local logger · ' + target.serial : 'Local logger',
+    groupTime: group => {
+      if (!group.at) return null;
+      const fresh =
+        live && within(group.at, now, groupLife[group.id] ?? energyFreshMs);
+      return (
+        (fresh ? 'Measured ' : 'Last recorded ') + observed(group.at, now, true)
+      );
+    },
   };
-  async function save() {
-    const parse = (value: string) =>
-      value.trim() === ''
-        ? null
-        : /^\d+$/.test(value.trim())
-        ? Number(value.trim())
-        : NaN;
-    const next = { pv1: parse(values.pv1), pv2: parse(values.pv2) };
-    if (!isPanelCounts(next)) {
-      setError(
-        'Use a positive whole number for each string, or leave the count blank.',
-      );
-      return;
-    }
-    Keyboard.dismiss();
-    setBusy(true);
-    setError('');
-    try {
-      await saveCounts(next);
-      setEditing(false);
-      setMessage('Panel counts saved.');
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Could not save panel counts.',
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <View style={s.gap}>
-      {editing ? (
-        <>
-          <Text style={s.h3}>Panels on each input</Text>
-          <Text style={s.small}>Leave a count blank if it is unknown.</Text>
-          {(['pv1', 'pv2'] as CountsKey[]).map(key => (
-            <View key={key} style={s.gap}>
-              <Text style={s.rowLabel}>{key.toUpperCase()} panel count</Text>
-              <TextInput
-                value={values[key]}
-                accessibilityLabel={key.toUpperCase() + ' panel count'}
-                keyboardType="number-pad"
-                inputMode="numeric"
-                editable={!busy}
-                returnKeyType="done"
-                onChangeText={value =>
-                  setValues(previous => ({ ...previous, [key]: value }))
-                }
-                style={s.field}
-              />
-            </View>
-          ))}
-          <Action
-            title={busy ? 'Saving…' : 'Save counts'}
-            onPress={save}
-            disabled={busy}
-          />
-          <Action
-            title="Cancel"
-            secondary
-            onPress={() => {
-              setEditing(false);
-              setError('');
-            }}
-            disabled={busy}
-          />
-        </>
-      ) : (
-        <Action
-          title={
-            counts.pv1 === null && counts.pv2 === null
-              ? 'Set panel counts'
-              : 'Edit panel counts'
-          }
-          secondary
-          onPress={begin}
-        />
-      )}
-      {!!message && (
-        <Text accessibilityLiveRegion="polite" style={s.small}>
-          {message}
-        </Text>
-      )}
-      {!!error && <Note error>{error}</Note>}
-    </View>
-  );
 }
 
-export function Rows({ group }: { group: DeviceGroup }) {
-  return (
-    <View>
-      {group.rows.map(row => (
-        <Row key={row.label} label={row.label} value={reading(row)} />
-      ))}
-    </View>
-  );
-}
-function Matrix({ group }: { group: DeviceGroup }) {
-  const { counts } = useData();
-  const solar = group.id === 'solar';
-  const names = solar ? ['PV1', 'PV2'] : ['Phase R', 'Phase S', 'Phase T'];
-  const metrics = solar
-    ? ['voltage', 'current', 'input power']
-    : ['voltage', 'current', 'apparent power'];
-  const labels = solar
-    ? ['Voltage', 'Current', 'String power']
-    : ['Voltage', 'Current', 'Apparent power'];
-  const used = new Set(
-    names.flatMap(name => metrics.map(metric => name + ' ' + metric)),
-  );
-  return (
-    <View style={s.gap}>
-      {names.map((name, i) => {
-        const cells = metrics.map(metric =>
-          group.rows.find(row => row.label === name + ' ' + metric),
-        );
-        const count = i === 0 ? counts.pv1 : counts.pv2;
-        const average = solar
-          ? averagePanelWatts(cells[2]?.value, count)
-          : null;
-        return (
-          <View key={name} style={d.input}>
-            <View style={s.between}>
-              <Text style={s.h3}>{name}</Text>
-              {solar && (
-                <Text style={s.small}>
-                  {count === null
-                    ? 'Panel count unknown'
-                    : count + ' ' + (count === 1 ? 'panel' : 'panels')}
-                </Text>
-              )}
-            </View>
-            <View style={d.metrics}>
-              {cells.map((cell, j) => (
-                <View
-                  key={metrics[j]}
-                  style={d.metric}
-                  accessible
-                  accessibilityLabel={labels[j] + ', ' + reading(cell)}
-                >
-                  <Text style={s.small}>{labels[j]}</Text>
-                  <Text style={d.figure}>{reading(cell)}</Text>
-                </View>
-              ))}
-            </View>
-            {solar && (
-              <Row
-                label="Average per panel"
-                value={
-                  average === null
-                    ? '—'
-                    : average.toLocaleString(undefined, {
-                        maximumFractionDigits: 1,
-                      }) + ' W'
-                }
-              />
-            )}
-          </View>
-        );
-      })}
-      {solar && <CountEditor />}
-      <Rows
-        group={{
-          ...group,
-          rows: group.rows.filter(row => !used.has(row.label)),
-        }}
-      />
-    </View>
-  );
-}
-function GroupBody({ group }: { group: DeviceGroup }) {
-  const { live, now } = useConnection();
-  return (
-    <View style={s.gap}>
-      {group.source && <Text style={s.small}>{group.source}</Text>}
-      {(group.at || group.id in groupLife) && (
-        <Stamp
-          at={group.at}
-          now={now}
-          live={live}
-          lifetime={groupLife[group.id] ?? energyFreshMs}
-        />
-      )}
-      {group.id === 'solar' || group.id === 'grid' ? (
-        <Matrix group={group} />
-      ) : group.rows.length ? (
-        <Rows group={group} />
-      ) : (
-        <Text style={s.body}>Awaiting measurements.</Text>
-      )}
-    </View>
-  );
-}
-export function GroupCard({
+function GroupCard({
   group,
-  children,
+  time,
 }: {
   group: DeviceGroup;
-  children?: React.ReactNode;
+  time: string | null;
 }) {
   const { expanded, toggleSection } = useData();
   const open = expanded[group.id] ?? group.id === 'solar';
@@ -300,64 +106,85 @@ export function GroupCard({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={(open ? 'Collapse ' : 'Expand ') + group.title}
+        accessibilityHint={time ?? undefined}
         accessibilityState={{ expanded: open }}
         onPress={() => toggleSection(group.id)}
         style={d.sectionHead}
       >
-        <Text style={[s.h3, s.grow]}>{group.title}</Text>
-        <Icon name={open ? 'down' : 'right'} size={17} />
+        <View style={d.icon}>
+          <Icon name={layout.get(group.id)?.icon ?? 'pulse'} size={17} />
+        </View>
+        <View style={s.grow}>
+          <Text style={s.h3}>{group.title}</Text>
+          {!!time && <Text style={d.stamp}>{time}</Text>}
+        </View>
+        <Icon name={open ? 'down' : 'right'} color={palette.muted} size={16} />
       </Pressable>
       {open && (
         <View style={d.sectionBody}>
-          {children ?? <GroupBody group={group} />}
+          {!!group.source && <Text style={s.small}>{group.source}</Text>}
+          <GroupReadings group={group} />
         </View>
       )}
     </View>
   );
 }
 
-export function Devices({
-  connectionControls,
+export function DeviceReport({
+  report,
+  controls,
 }: {
-  connectionControls: React.ReactNode;
+  report: DeviceReportData;
+  controls: React.ReactNode;
 }) {
-  const { groups } = useData();
-  const [filter, setFilter] = useState('All');
-  const sorted = groups.some(g => g.id === 'solar')
-    ? [...groups]
-    : [waiting('solar'), ...groups];
-  const rank = (id: string) =>
-    order.indexOf(id) < 0 ? order.length : order.indexOf(id);
-  const filtered = sorted
-    .filter(g => filter === 'All' || (category[g.id] ?? 'Equipment') === filter)
-    .sort((a, b) => rank(a.id) - rank(b.id));
+  const [filter, setFilter] = useState<Filter>('All');
+  const groups = report.groups.some(g => g.id === 'solar')
+    ? report.groups
+    : [emptySolar, ...report.groups];
+  const visible = groups
+    .filter(
+      g =>
+        filter === 'All' ||
+        (layout.get(g.id)?.filter ?? 'Equipment') === filter,
+    )
+    .sort(
+      (a, b) =>
+        (layout.get(a.id)?.order ?? sections.length) -
+        (layout.get(b.id)?.order ?? sections.length),
+    );
   return (
     <KeyboardAvoidingView
       style={s.page}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
       <FlatList
-        data={filtered}
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={s.container}
+        contentContainerStyle={[s.container, d.report]}
+        data={visible}
         keyExtractor={g => g.id}
-        renderItem={({ item }) => <GroupCard group={item} />}
+        renderItem={({ item }) => (
+          <GroupCard group={item} time={report.groupTime(item)} />
+        )}
         ListHeaderComponent={
           <View style={s.gap}>
-            <Text accessibilityRole="header" style={s.title}>
-              Device details
-            </Text>
-            <Text style={s.small}>Measurements from the local logger</Text>
+            <View style={s.titleSpace}>
+              <Text accessibilityRole="header" style={s.title}>
+                Device details
+              </Text>
+              <Text style={s.small}>{report.source}</Text>
+            </View>
+            {report.notice}
             <View style={d.filters}>
-              {['All', 'Production', 'Diagnostics', 'Equipment'].map(label => (
+              {filters.map(label => (
                 <Pressable
                   key={label}
                   accessibilityRole="button"
+                  accessibilityLabel={label}
                   accessibilityState={{ selected: filter === label }}
-                  style={[d.chip, filter === label && d.selected]}
                   onPress={() => setFilter(label)}
+                  style={[d.chip, filter === label && d.selected]}
                 >
-                  <Text style={[s.small, filter === label && d.on]}>
+                  <Text style={[d.chipText, filter === label && d.on]}>
                     {label}
                   </Text>
                 </Pressable>
@@ -366,11 +193,28 @@ export function Devices({
           </View>
         }
         ListEmptyComponent={
-          <Text style={s.body}>Awaiting measurements in this group.</Text>
+          <Text style={s.body}>
+            No {filter.toLowerCase()} readings available from this source.
+          </Text>
         }
-        ListFooterComponent={<>{connectionControls}</>}
+        ListFooterComponent={<>{controls}</>}
       />
     </KeyboardAvoidingView>
+  );
+}
+
+export function Devices({
+  connectionControls,
+}: {
+  connectionControls: React.ReactNode;
+}) {
+  const report = useLocalReport();
+  return (
+    <DeviceReport
+      key={report.source}
+      report={report}
+      controls={connectionControls}
+    />
   );
 }
 
@@ -392,10 +236,30 @@ const detailSpecs: Record<
     },
   ],
   inverter: [
-    { id: 'inverter', title: 'Temperature and power limits' },
-    { id: 'output', title: 'Operation' },
-    { id: 'energy', title: 'Generation' },
-    { id: 'equipment', title: 'Ratings and firmware' },
+    {
+      id: 'output',
+      title: 'Operation',
+      fields: ['Operating state', 'AC output power', 'Total PV input power'],
+    },
+    {
+      id: 'inverter',
+      title: 'Power limits',
+      fields: ['Maximum output power limit', 'Derating mode'],
+    },
+    {
+      id: 'energy',
+      title: 'Generation',
+      fields: [
+        'AC energy today',
+        'Lifetime AC energy',
+        'Lifetime operating time',
+      ],
+    },
+    {
+      id: 'equipment',
+      title: 'Firmware',
+      fields: ['Firmware version', 'Control firmware version'],
+    },
   ],
   grid: [
     { id: 'grid', title: 'Three-phase readings' },
@@ -406,8 +270,23 @@ const detailSpecs: Record<
     },
   ],
 };
-export function EquipmentDetails({ equipment }: { equipment: Equipment }) {
-  const { groups } = useData();
+
+export function EquipmentReport({
+  equipment,
+  report,
+}: {
+  equipment: Equipment;
+  report: DeviceReportData;
+}) {
+  const { groups, cloud, groupTime } = report;
+  const inverter = groups.find(group => group.id === 'inverter');
+  const temperatures =
+    inverter?.rows
+      .filter(row => row.unit === '°C')
+      .map(row => ({
+        ...row,
+        label: row.label.replace(/ temperature$/, ''),
+      })) ?? [];
   return (
     <KeyboardAvoidingView
       style={s.page}
@@ -421,29 +300,40 @@ export function EquipmentDetails({ equipment }: { equipment: Equipment }) {
           <Text accessibilityRole="header" style={s.title}>
             {titles[equipment]}
           </Text>
-          <Text style={s.body}>
-            {equipment === 'grid'
-              ? 'Measured at the inverter AC terminals'
-              : equipment === 'inverter'
-              ? 'Growatt MOD 10KTL3-X'
-              : 'Two MPPT inputs'}
-          </Text>
+          <Text style={s.small}>{report.source}</Text>
         </View>
-        {detailSpecs[equipment].map(spec => {
-          const original = groups.find(g => g.id === spec.id);
-          const group = original ?? {
-            id: spec.id,
-            title: spec.title,
+        {report.notice}
+        {equipment === 'inverter' && (
+          <View style={s.card}>
+            <TemperatureTiles
+              rows={temperatures}
+              stamp={
+                temperatures.length && inverter
+                  ? groupTime(inverter) ?? 'Measurement time unavailable'
+                  : 'Awaiting temperature readings'
+              }
+            />
+          </View>
+        )}
+        {detailSpecs[equipment].map(({ id, title, fields }) => {
+          const group = groups.find(g => g.id === id) ?? {
+            id,
+            title,
             at: null,
             rows: [],
           };
-          const rows = spec.fields
-            ? group.rows.filter(row => spec.fields!.includes(row.label))
+          const rows = fields
+            ? group.rows.filter(row => fields.includes(row.label))
             : group.rows;
+          // Cloud families expose different fields. Only the primary equipment view needs an empty state.
+          const primary = equipment === 'inverter' ? 'output' : equipment;
+          if (cloud && !rows.length && id !== primary) return null;
+          const time = rows.length ? groupTime(group) : null;
           return (
-            <View key={spec.id} style={s.card}>
-              <Text style={s.h2}>{spec.title}</Text>
-              <GroupBody group={{ ...group, rows }} />
+            <View key={id} style={s.card}>
+              <Text style={s.h3}>{title}</Text>
+              {!!time && <Text style={d.stamp}>{time}</Text>}
+              <GroupReadings group={{ ...group, rows }} />
             </View>
           );
         })}
@@ -451,38 +341,55 @@ export function EquipmentDetails({ equipment }: { equipment: Equipment }) {
     </KeyboardAvoidingView>
   );
 }
+
+export function EquipmentDetails({ equipment }: { equipment: Equipment }) {
+  const report = useLocalReport();
+  return (
+    <EquipmentReport
+      key={report.source}
+      equipment={equipment}
+      report={report}
+    />
+  );
+}
+
 const d = StyleSheet.create({
-  section: { backgroundColor: palette.paper, borderRadius: 15 },
+  report: { gap: 10 },
+  section: {
+    backgroundColor: palette.paper,
+    borderRadius: 13,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: palette.line,
+  },
   sectionHead: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 58,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+    minHeight: 55,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
     gap: 8,
   },
-  sectionBody: { padding: 16, paddingTop: 0 },
-  input: {
-    backgroundColor: palette.page,
-    borderRadius: 11,
-    padding: 12,
-    gap: 9,
+  sectionBody: { paddingHorizontal: 13, paddingBottom: 12, gap: 7 },
+  icon: {
+    width: 27,
+    height: 27,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: palette.wash,
+    borderRadius: 8,
   },
-  metrics: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  metric: { flexGrow: 1, flexBasis: 74 },
-  figure: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: palette.ink,
-    fontVariant: ['tabular-nums'],
-  },
-  filters: { flexDirection: 'row', gap: 4, flexWrap: 'wrap' },
+  stamp: { color: palette.muted, fontSize: 12, marginTop: 2 },
+  filters: { flexDirection: 'row', gap: 5, flexWrap: 'wrap' },
   chip: {
     minHeight: 44,
     justifyContent: 'center',
-    paddingHorizontal: 9,
-    borderRadius: 12,
+    paddingHorizontal: 12,
+    backgroundColor: palette.paper,
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: palette.line,
   },
-  selected: { backgroundColor: palette.navy },
-  on: { color: 'white', fontWeight: '700' },
+  chipText: { color: palette.muted, fontSize: 13, fontWeight: '600' },
+  selected: { backgroundColor: palette.navy, borderColor: palette.navy },
+  on: { color: palette.paper },
 });

@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { AppState } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { open } from '@op-engineering/op-sqlite';
 import * as network from '../logger';
 import { MonitorController } from './controller';
@@ -20,7 +20,11 @@ export function useMonitor() {
   const [monitor] = useState(() => new MonitorController(openStore, network));
   const state = useSyncExternalStore(monitor.subscribe, monitor.snapshot);
   useEffect(() => {
-    const subscription = AppState.addEventListener('change', next => monitor.setForeground(next === 'active'));
+    const subscription = AppState.addEventListener('change', next => {
+      // The iOS Local Network prompt briefly makes the app inactive.
+      if (Platform.OS === 'ios' && next === 'inactive') return;
+      monitor.setForeground(next === 'active');
+    });
     monitor.setForeground(AppState.currentState === 'active');
     return () => {
       subscription.remove();
@@ -29,7 +33,7 @@ export function useMonitor() {
   }, [monitor]);
   return {...state, setAccountSerial: monitor.setAccountSerial,
     scan: monitor.scan, connect: monitor.connect, cancelScan: monitor.cancelScan,
-    disconnect: monitor.disconnect, saveCounts: monitor.saveCounts, toggleSection: monitor.toggleSection,
+    deferLoggerSetup: monitor.deferLoggerSetup, disconnect: monitor.disconnect, saveCounts: monitor.saveCounts, toggleSection: monitor.toggleSection,
     history: monitor.history};
 }
 

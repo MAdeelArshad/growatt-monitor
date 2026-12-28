@@ -21,6 +21,7 @@ import {
   Account,
   CloudContext,
   CloudDetails,
+  CloudEquipmentDetails,
   CloudEvents,
   CloudOverview,
   useCloud,
@@ -48,8 +49,8 @@ import {
 
 type Routes = {
   Monitor: undefined;
-  Pair: undefined;
-  Equipment: { id: Equipment };
+  Pair: { editAddress?: boolean } | undefined;
+  Equipment: { id: Equipment; source?: 'cloud' | 'local' };
 };
 type Screen<K extends keyof Routes> = NativeStackScreenProps<Routes, K>;
 const Stack = createNativeStackNavigator<Routes>();
@@ -140,7 +141,12 @@ function Connections({ pair }: { pair: () => void }) {
         {account?.serial}
       </Text>
       {matches && <Text style={s.body}>Local logger {target?.host}</Text>}
-      <Action title="Find on Wi-Fi" secondary onPress={pair} disabled={busy} />
+      <Action
+        title={matches ? 'Update logger IP' : 'Set up local Wi-Fi'}
+        secondary
+        onPress={pair}
+        disabled={busy}
+      />
       {matches && (
         <Action
           title="Disconnect local logger"
@@ -193,7 +199,7 @@ function Home({ navigation }: Screen<'Monitor'>) {
       ? 'Local · Live'
       : 'Saved on phone'
     : cloudLabel;
-  const pair = () => navigation.navigate('Pair');
+  const pair = () => navigation.navigate('Pair', { editAddress: matches });
   const controls = <Connections pair={pair} />;
   return (
     <View style={s.page}>
@@ -235,6 +241,10 @@ function Home({ navigation }: Screen<'Monitor'>) {
           <CloudOverview
             pair={pair}
             details={() => setTab('device')}
+            open={id =>
+              navigation.navigate('Equipment', { id, source: 'cloud' })
+            }
+            toEvents={() => setTab('events')}
             hasLocal={matches}
           />
         )
@@ -274,11 +284,12 @@ function Home({ navigation }: Screen<'Monitor'>) {
     </View>
   );
 }
-function Pair({ navigation }: Screen<'Pair'>) {
+function Pair({ route, navigation }: Screen<'Pair'>) {
   const { account } = useCloud();
   return account ? (
     <Pairing
       serial={account.serial}
+      editAddress={route.params?.editAddress}
       onClose={() => navigation.goBack()}
       onDone={() => navigation.goBack()}
     />
@@ -298,7 +309,9 @@ function Details({ route, navigation }: Screen<'Equipment'>) {
           <Text style={s.link}>‹ Back to overview</Text>
         </Pressable>
       </View>
-      {account && local.target?.serial === account.serial ? (
+      {account && route.params.source === 'cloud' ? (
+        <CloudEquipmentDetails equipment={route.params.id} />
+      ) : account && local.target?.serial === account.serial ? (
         <EquipmentDetails equipment={route.params.id} />
       ) : (
         <Note>Reconnect to the selected inverter to view local readings.</Note>
@@ -338,7 +351,11 @@ function Content() {
     <ClockContext.Provider value={now}>
       <MonitorContext.Provider value={local}>
         <CloudContext.Provider value={cloud}>
-          {!local.ready || !cloud.ready ? (
+          {!local.ready ||
+          !cloud.ready ||
+          (cloud.account &&
+            local.loggerSetup === 'loading' &&
+            local.status !== 'storage_error') ? (
             <View style={app.loading}>
               <Brand />
               <ActivityIndicator color={palette.blue} />
@@ -346,6 +363,12 @@ function Content() {
             </View>
           ) : !cloud.account ? (
             <Account />
+          ) : local.loggerSetup === 'offer' ? (
+            <Pairing
+              key={cloud.account.serial}
+              serial={cloud.account.serial}
+              onDefer={local.deferLoggerSetup}
+            />
           ) : (
             <NavigationContainer
               key={cloud.account.region + '-' + cloud.account.serial}

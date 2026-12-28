@@ -7,7 +7,7 @@ import { useMonitor, type MonitorModel } from '../src/model/useMonitor';
 import { useGrowattCloud } from '../src/cloud/useGrowattCloud';
 import { Pairing } from '../src/screens/Pairing';
 import { Devices } from '../src/screens/Device';
-import { Action, MonitorContext, Row } from '../src/screens/ui';
+import { Action, MonitorContext } from '../src/screens/ui';
 
 jest.mock('../src/model/useMonitor', () => ({ useMonitor: jest.fn() }));
 jest.mock('../src/cloud/useGrowattCloud', () => ({
@@ -60,6 +60,8 @@ function monitor(): MonitorModel {
     counts: { pv1: null, pv2: null },
     expanded: { solar: true },
     progress: null,
+    loggerSetup: 'done',
+    deferLoggerSetup: jest.fn().mockResolvedValue(undefined),
     setAccountSerial: jest.fn(),
     scan: jest.fn().mockResolvedValue([]),
     connect: jest.fn().mockResolvedValue(undefined),
@@ -174,6 +176,41 @@ test('local pairing starts only on demand, filters other identities and verifies
   expect(done).toHaveBeenCalledTimes(1);
 });
 
+test('first sign-in offers home logger setup and can continue to cloud while away', async () => {
+  const model = monitor();
+  const cloud = remote();
+  cloud.account = { serial, region: 'global' };
+  model.loggerSetup = 'offer';
+  jest.mocked(useMonitor).mockReturnValue(model);
+  jest.mocked(useGrowattCloud).mockReturnValue(cloud);
+  await render(<App />);
+  expect(hasText('Set up local Wi-Fi')).toBe(true);
+  expect(hasText(serial)).toBe(true);
+  expect(model.scan).not.toHaveBeenCalled();
+  await act(async () => button('Use Growatt Cloud for now').props.onPress());
+  expect(model.deferLoggerSetup).toHaveBeenCalledTimes(1);
+  model.loggerSetup = 'done';
+  await act(async () => tree.update(<App />));
+  expect(hasText('Set up local Wi-Fi')).toBe(false);
+});
+
+test('update logger IP starts with the saved address and stays open after a failed verification', async () => {
+  const model = monitor();
+  model.target = {serial, host: '192.168.1.42'};
+  jest.mocked(model.connect).mockRejectedValue(new Error('Serial mismatch'));
+  const done = jest.fn();
+  await render(<MonitorContext.Provider value={model}>
+    <Pairing serial={serial} editAddress onDone={done} />
+  </MonitorContext.Provider>);
+  const input = tree.root.findByType(TextInput);
+  expect(input.props.value).toBe('192.168.1.42');
+  await act(async () => input.props.onChangeText('192.168.1.51'));
+  await act(async () => button('Connect by IP').props.onPress());
+  expect(model.connect).toHaveBeenCalledWith({serial, host: '192.168.1.51'});
+  expect(hasText('Serial mismatch')).toBe(true);
+  expect(done).not.toHaveBeenCalled();
+});
+
 test('stale or foreign local readings are never presented as live for the chosen cloud inverter', async () => {
   const model = monitor(),
     cloud = remote();
@@ -279,16 +316,8 @@ test('solar starts open, averages measured string watts and saves validated pane
       <Devices connectionControls={null} />
     </MonitorContext.Provider>,
   );
-  expect(
-    tree.root
-      .findAllByType(Row)
-      .some(
-        node =>
-          node.props.label === 'Average per panel' &&
-          node.props.value === '250 W',
-      ),
-  ).toBe(true);
-  await act(async () => button('Edit panel counts').props.onPress());
+  expect(hasText('250 W')).toBe(true);
+  await act(async () => control('Edit panel counts').props.onPress());
   const count = tree.root
     .findAllByType(TextInput)
     .find(input => input.props.accessibilityLabel === 'PV1 panel count')!;

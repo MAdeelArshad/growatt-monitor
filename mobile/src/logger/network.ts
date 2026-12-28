@@ -1,3 +1,4 @@
+import {androidWifi} from './androidWifi';
 import NetInfo from '@react-native-community/netinfo';
 import {PermissionsAndroid, Platform} from 'react-native';
 
@@ -98,6 +99,7 @@ function privateRange(number: number) {
 }
 
 export interface WifiNetwork {
+  id?: string;
   address: string;
   first: number;
   last: number;
@@ -119,6 +121,11 @@ export function wifiSubnet(address: string | null, mask: string | null): WifiNet
 
 export async function currentWifi(signal: AbortSignal) {
   checkActive(signal);
+  if (Platform.OS === 'android') {
+    const {id, address, prefix} = await androidWifi.current();
+    checkActive(signal);
+    return {...wifiSubnet(address, ipv4Text(2 ** 32 - 2 ** (32 - prefix))), id};
+  }
   const state = await NetInfo.refresh();
   checkActive(signal);
   if (state.type !== 'wifi' || !state.isConnected) {
@@ -127,9 +134,13 @@ export async function currentWifi(signal: AbortSignal) {
   return wifiSubnet(state.details.ipAddress, state.details.subnet);
 }
 
-export function checkHost(host: string, network: WifiNetwork) {
+export function onSubnet(host: string, network: WifiNetwork) {
   const number = ipv4Number(host);
-  if (!Number.isFinite(number) || number < network.first || number > network.last || host === network.address) {
+  return number >= network.first && number <= network.last && host !== network.address;
+}
+
+export function checkHost(host: string, network: WifiNetwork) {
+  if (!onSubnet(host, network)) {
     throw new Error('Enter the logger’s IPv4 address on this phone’s current Wi-Fi subnet.');
   }
 }

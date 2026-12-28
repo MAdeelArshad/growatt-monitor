@@ -11,16 +11,16 @@ import type { DeviceGroup, MonitorModel } from '../model/useMonitor';
 import { observed, powerFreshMs, within } from '../../../web/format';
 
 export const palette = {
-  navy: '#17324b',
-  ink: '#152f45',
-  muted: '#4f6577',
-  line: '#cfdae2',
-  page: '#eff4f7',
+  navy: '#172d48',
+  ink: '#132941',
+  muted: '#55677a',
+  line: '#dce4ed',
+  page: '#f7f9fc',
   paper: '#ffffff',
-  blue: '#195d8e',
-  wash: '#e5eff6',
+  blue: '#2366b2',
+  wash: '#eaf3fc',
   gold: '#ffd18a',
-  green: '#196446',
+  green: '#176650',
   mint: '#e4f4e9',
   rust: '#8b4423',
   amber: '#fff0da',
@@ -37,6 +37,7 @@ type GlyphName =
   | 'down'
   | 'close'
   | 'pulse'
+  | 'calendar'
   | 'grid'
   | 'temperature'
   | 'check';
@@ -50,6 +51,7 @@ const paths: Record<GlyphName, string> = {
   right: 'm9 5 7 7-7 7',
   down: 'm5 9 7 7 7-7',
   close: 'm6 6 12 12M18 6 6 18',
+  calendar: 'M4 5h16v16H4zM4 10h16M8 3v4m8-4v4',
   pulse: 'M2 12h4l3-7 5 14 3-7h5',
   grid: 'm8 2 8 0-4 7h6L8 22l3-10H6z',
   temperature: 'M9 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0zM12 8v8',
@@ -228,6 +230,8 @@ export const s = StyleSheet.create({
   },
   card: {
     backgroundColor: palette.paper,
+    borderWidth: 1,
+    borderColor: palette.line,
     borderRadius: 18,
     padding: 18,
     gap: 12,

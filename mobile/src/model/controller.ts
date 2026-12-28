@@ -5,6 +5,7 @@ import { emptyReadings, type DeviceSnapshot, type MonitorStore, type Target } fr
 
 export interface MonitorState extends DeviceSnapshot {
   ready: boolean;
+  loggerSetup: 'loading' | 'offer' | 'done';
   target: Target | null;
   status: string;
   expanded: Record<string, boolean>;
@@ -30,11 +31,13 @@ function checkSignal(signal: AbortSignal) {
 export class MonitorController {
   private state: MonitorState = {
     ...emptyReadings(), ready: false, status: 'unconfigured', target: null,
-    progress: null, expanded: {solar: true},
+    progress: null, expanded: {solar: true}, loggerSetup: 'loading',
   };
   private readonly listeners = new Set<() => void>();
   private visible = this.state;
   private accountSerial: string | null = null;
+  private preferences?: Awaited<ReturnType<MonitorStore['preferences']>>;
+  private selection = 0;
   private foreground = false;
   private store?: MonitorStore;
   private loading?: Promise<void>;
@@ -58,6 +61,12 @@ export class MonitorController {
     this.visible = target && target.serial !== this.accountSerial
       ? {...this.state, ...emptyReadings(), target: null}
       : this.state;
+    const preferences = this.preferences;
+    this.visible = {...this.visible,
+      counts: preferences?.counts ?? {pv1: null, pv2: null},
+      expanded: preferences?.expanded ?? {solar: true},
+      loggerSetup: this.visible.target || preferences?.setupDone ? 'done' : preferences ? 'offer' : 'loading',
+    };
     for (const listener of this.listeners) listener();
   }
 
@@ -104,12 +113,29 @@ export class MonitorController {
     return this.foreground ? 'connecting' : 'paused';
   }
 
+  private async loadPreferences() {
+    const serial = this.accountSerial;
+    const selection = this.selection;
+    if (!serial || !this.store) return;
+    try {
+      const preferences = await this.store.preferences(serial);
+      if (this.selection !== selection) return;
+      this.preferences = preferences;
+      this.update({});
+    } catch {
+      if (this.selection === selection) this.update({status: 'storage_error'});
+    }
+  }
+
   setAccountSerial = (serial: string | null) => {
     if (this.accountSerial === serial) return;
     this.accountSerial = serial;
+    this.selection++;
+    this.preferences = undefined;
     this.abort();
     const status = this.state.status === 'storage_error' ? 'storage_error' : this.idleStatus(this.state.target);
     this.update({progress: null, status});
+    this.loadPreferences();
     this.startMonitor();
   };
 
@@ -145,6 +171,7 @@ export class MonitorController {
       this.store = store;
       const status = this.idleStatus(saved.target);
       this.update({...saved, ready: true, status});
+      await this.loadPreferences();
       this.startMonitor();
     } catch {
       this.update({ready: true, status: 'storage_error'});
@@ -218,14 +245,14 @@ export class MonitorController {
       await this.preparePairing(serial, signal);
       const found = await this.network.discover(serial, signal, (checked, total) => {
         if (!signal.aborted) this.update({progress: {checked, total}});
-      });
+      }, this.visible.target?.host);
       checkSignal(signal);
       return found;
     }, true);
   };
 
   cancelScan = () => {
-    if (this.current?.kind !== 'scan') return;
+    if (this.current?.kind !== 'scan' && this.current?.kind !== 'connect') return;
     this.abort();
     this.update({progress: null});
     this.startMonitor();
@@ -246,6 +273,7 @@ export class MonitorController {
       }
       checkSignal(signal);
       const saved = await this.persistence(db => db.select(target));
+      if (target.serial === this.accountSerial && this.preferences) this.preferences.setupDone = true;
       this.update({...saved, target, status: this.idleStatus(target)});
       if (target.serial !== this.accountSerial) checkSignal(signal);
     }, true);
@@ -259,16 +287,37 @@ export class MonitorController {
     });
   };
 
+  deferLoggerSetup = async () => {
+    const serial = this.accountSerial;
+    if (!serial) throw new Error('Choose your Growatt inverter first.');
+    await this.persistence(db => db.deferSetup(serial));
+    if (serial === this.accountSerial && this.preferences) {
+      this.preferences.setupDone = true;
+      this.update({});
+    }
+  };
+
   saveCounts = async (counts: PanelCounts) => {
     if (!isPanelCounts(counts)) throw new Error('Enter a positive whole number for each configured string.');
-    const serial = this.visible.target?.serial;
-    if (!serial) throw new Error('Select a verified inverter first.');
+    const serial = this.accountSerial;
+    if (!serial) throw new Error('Choose your Growatt inverter first.');
     await this.persistence(db => db.saveCounts(serial, counts));
-    if (this.visible.target?.serial === serial) this.update({counts});
+    if (this.accountSerial === serial && this.preferences) {
+      this.preferences.counts = counts;
+      this.update({});
+    }
   };
 
   toggleSection = (id: string) => {
-    this.persistence(db => db.toggleSection(id)).then(expanded => this.update({expanded})).catch(() => {
+    const serial = this.accountSerial;
+    if (!serial || !this.preferences) return;
+    const defaults = this.preferences.expanded;
+    this.persistence(db => db.toggleSection(id, serial, defaults)).then(expanded => {
+      if (serial === this.accountSerial && this.preferences) {
+        this.preferences.expanded = expanded;
+        this.update({});
+      }
+    }).catch(() => {
       // persistence() exposes write failures through the monitor status.
     });
   };

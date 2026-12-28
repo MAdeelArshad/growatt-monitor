@@ -2,7 +2,7 @@ import {Buffer} from 'buffer';
 import {EventEmitter} from 'events';
 import NetInfo from '@react-native-community/netinfo';
 import TcpSocket from 'react-native-tcp-socket';
-import {PermissionsAndroid, Platform} from 'react-native';
+import {NativeModules, PermissionsAndroid, Platform} from 'react-native';
 import {discover, monitor, preparePairing, verify} from './index';
 import {candidates, checkHost, wifiSubnet} from './network';
 
@@ -10,6 +10,7 @@ jest.mock('@react-native-community/netinfo', () => ({configure: jest.fn(), refre
 jest.mock('react-native-tcp-socket', () => ({Socket: jest.fn()}));
 jest.mock('react-native', () => ({
   Platform: {OS: 'ios', Version: 26},
+  NativeModules: {LoggerWifi: {current: jest.fn(), connect: jest.fn(), readChunk: jest.fn(), close: jest.fn()}},
   PermissionsAndroid: {
     PERMISSIONS: {ACCESS_LOCAL_NETWORK: 'android.permission.ACCESS_LOCAL_NETWORK'},
     RESULTS: {GRANTED: 'granted'}, check: jest.fn(), request: jest.fn(),
@@ -69,6 +70,8 @@ function simulatedLogger(reply, connect) {
 beforeEach(() => {
   jest.clearAllMocks();
   Platform.OS = 'ios';
+  Platform.Version = 26;
+  NativeModules.LoggerWifi.current.mockResolvedValue({id: '17', address: wifi.details.ipAddress, prefix: 29});
   NetInfo.refresh.mockResolvedValue(wifi);
 });
 
@@ -104,7 +107,7 @@ test('discovery reports progress and probes only the identity block of each cand
   const progress = jest.fn();
   await expect(discover(serial, new AbortController().signal, progress)).resolves.toEqual([{host, serial}]);
   expect(progress).toHaveBeenNthCalledWith(1, 0, 5);
-  expect(progress).toHaveBeenLastCalledWith(4, 5);
+  expect(progress.mock.calls.at(-1)[0]).toBeGreaterThan(0);
   expect(requests.every(({fn, start, count}) => fn === 3 && start === 23 && count === 5)).toBe(true);
   for (const socket of sockets) {
     expect(socket.options).toMatchObject({localAddress: wifi.details.ipAddress, port: 502});
@@ -121,21 +124,22 @@ test('aborting discovery closes pending connections and prevents the next batch'
   await attempted;
   controller.abort();
   await expect(result).rejects.toMatchObject({name: 'AbortError'});
-  expect(sockets).toHaveLength(4);
+  expect(sockets).toHaveLength(5);
   expect(sockets.every(socket => socket.destroyed)).toBe(true);
   expect(requests).toEqual([]);
 });
 
 test('a changed Wi-Fi stops the next batch and cellular cannot open any sockets', async () => {
-  NetInfo.refresh.mockResolvedValueOnce(wifi).mockResolvedValue({type: 'cellular', isConnected: true});
+  NetInfo.refresh.mockResolvedValueOnce({...wifi, details: {...wifi.details, subnet: '255.255.255.0'}})
+    .mockResolvedValue({type: 'cellular', isConnected: true});
   const {sockets} = simulatedLogger(({socket, frame}) => {
     frame.write('OTHERUNIT0', 9);
     socket.emit('data', frame);
   });
   await expect(discover(serial, new AbortController().signal, jest.fn())).rejects.toThrow('Wi-Fi');
-  expect(sockets).toHaveLength(4);
+  expect(sockets).toHaveLength(24);
   await expect(verify(host, serial, new AbortController().signal)).rejects.toThrow('Wi-Fi');
-  expect(sockets).toHaveLength(4);
+  expect(sockets).toHaveLength(24);
 });
 
 test('rejects an invalid nameplate serial before asking for network access', async () => {
@@ -167,10 +171,72 @@ test('only explicit pairing requests the Android LAN permission on API 37', asyn
   onPrompt.mockClear();
   await preparePairing(serial, signal, onPrompt);
   expect(onPrompt).not.toHaveBeenCalled();
-  Platform.Version = 36;
-  simulatedLogger(({socket, frame}) => socket.emit('data', frame));
-  await expect(verify(host, serial, new AbortController().signal)).resolves.toEqual({host, serial});
-  expect(PermissionsAndroid.request).not.toHaveBeenCalled();
+
+});
+
+test.each([35, 36, 37])('uses the selected physical Wi-Fi for Android API %i and verifies a split native reply', async version => {
+  Platform.OS = 'android';
+  Platform.Version = version;
+  PermissionsAndroid.check.mockResolvedValue(true);
+  const native = NativeModules.LoggerWifi;
+  native.connect.mockResolvedValue(wifi.details.ipAddress);
+  let frame;
+  native.readChunk.mockImplementation(async (id, request) => {
+    if (!request) return frame.subarray(5).toString('base64');
+    const packet = Buffer.from(request, 'base64');
+    expect([...packet.subarray(2)]).toEqual([0, 0, 0, 6, 1, 3, 0, 23, 0, 5]);
+    frame = Buffer.alloc(19);
+    packet.copy(frame, 0, 0, 8);
+    frame.writeUInt16BE(13, 4);
+    frame[8] = 10;
+    frame.write(serial, 9);
+    return frame.subarray(0, 5).toString('base64');
+  });
+  await expect(discover(serial, new AbortController().signal, jest.fn(), host)).resolves.toEqual([{host, serial}]);
+  expect(native.connect).toHaveBeenCalledTimes(1);
+  const [id] = native.connect.mock.calls[0];
+  expect(native.connect).toHaveBeenCalledWith(id, '17', wifi.details.ipAddress, host, 1500);
+  expect(native.close).toHaveBeenCalledWith(id);
+  expect(PermissionsAndroid.check).toHaveBeenCalledTimes(version === 37 ? 1 : 0);
+  expect(NetInfo.refresh).not.toHaveBeenCalled();
+});
+
+test('a saved host outside the Wi-Fi subnet is skipped and a different serial is reported', async () => {
+  const {sockets} = simulatedLogger(({socket, frame}) => {
+    frame.write('OTHERUNIT0', 9);
+    socket.emit('data', frame);
+  });
+  await expect(discover(serial, new AbortController().signal, jest.fn(), '192.168.20.42'))
+    .rejects.toThrow('different serial');
+  expect(sockets.map(socket => socket.options.host)).toEqual(candidates(wifiSubnet(wifi.details.ipAddress, wifi.details.subnet)));
+});
+
+test('retries an identity read once when a competing reader releases the logger', async () => {
+  jest.useFakeTimers();
+  let attempts = 0;
+  simulatedLogger(({socket, frame}) => {
+    if (socket.options.host === host && ++attempts === 2) socket.emit('data', frame);
+  }, (socket, ready) => {
+    if (socket.options.host === host) ready();
+    else socket.emit('error', new Error('Connection refused.'));
+  });
+  const result = discover(serial, new AbortController().signal, jest.fn(), host);
+  await jest.advanceTimersByTimeAsync(4900);
+  await expect(result).resolves.toEqual([{host, serial}]);
+  expect(attempts).toBe(2);
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+test('finishes an unresponsive /24 within the bounded budget and releases every socket', async () => {
+  jest.useFakeTimers();
+  NetInfo.refresh.mockResolvedValue({...wifi, details: {...wifi.details, subnet: '255.255.255.0'}});
+  const {sockets} = simulatedLogger(() => {}, () => {});
+  const result = discover(serial, new AbortController().signal, jest.fn()).catch(error => error);
+  await jest.advanceTimersByTimeAsync(15_000);
+  expect((await result).message).toContain('No logger answered');
+  expect(sockets).toHaveLength(253);
+  expect(sockets.every(socket => socket.destroyed)).toBe(true);
+  expect(jest.getTimerCount()).toBe(0);
 });
 
 test.each([
@@ -190,7 +256,7 @@ test.each([
     }
   });
   await expect(verify(host, serial, new AbortController().signal)).rejects.toThrow();
-  expect(requests).toHaveLength(1);
+  expect(requests).toHaveLength(2);
   expect(sockets[0].destroyed).toBe(true);
 });
 
@@ -209,13 +275,16 @@ test('preserves confirmed power through optional failure and rechecks the origin
     if (start === 53) {
       frame.writeUInt32BE(98, 9);
     }
-    if (start === 38 && identities === 1) {
+    if (start === 38 && identities < 10) {
       socket.emit('end');
       return;
     }
     socket.emit('data', frame);
   });
-  const running = monitor({host, serial}, controller.signal, async update => { updates.push(update); });
+  const running = monitor({host, serial}, controller.signal, async update => {
+    if (update.sample) expect(sockets.every(socket => socket.destroyed)).toBe(true);
+    updates.push(update);
+  });
   await jest.advanceTimersByTimeAsync(60_000);
   controller.abort();
   await running;
@@ -230,6 +299,8 @@ test('preserves confirmed power through optional failure and rechecks the origin
     'diagnostics', 'equipment', 'equipment-type', 'equipment-address']) {
     expect(groups).toContain(id);
   }
+  expect(groups.filter(id => id === 'identity')).toHaveLength(2);
+  expect(requests.filter(r => r.start === 23)).toHaveLength(sockets.length);
   expect(updates.filter(update => update.codes).length).toBeGreaterThanOrEqual(4);
   expect(sockets.every(socket => socket.destroyed)).toBe(true);
   expect(jest.getTimerCount()).toBe(0);

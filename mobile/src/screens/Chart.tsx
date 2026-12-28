@@ -18,7 +18,7 @@ const ranges: Record<HistoryRange, string> = {
   '1h': '1 hour',
   today: 'Today',
 };
-export function Chart() {
+export function Chart({ source }: { source?: string }) {
   const [range, setRange] = useState<HistoryRange>('15m');
   const { target, sample } = useData();
   return (
@@ -26,6 +26,7 @@ export function Chart() {
       <Text accessibilityRole="header" style={s.h2}>
         Production over time
       </Text>
+      {!!source && <Text style={s.small}>{source}</Text>}
       <View style={c.segment}>
         {(Object.keys(ranges) as HistoryRange[]).map(item => (
           <Pressable

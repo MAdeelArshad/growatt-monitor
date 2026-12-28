@@ -215,7 +215,7 @@ test('a lost power read keeps the last sample and open alarm, then reconnect res
   offline = false;
   await collector.poll();
   assert.equal(collector.connection().status, 'live');
-  assert.equal(requests.filter(([fc]) => fc === 3).length, 2);
+  assert.equal(requests.filter(([fc]) => fc === 3).length, 3);
 });
 
 for (const [reason, mutate] of Object.entries({
@@ -287,7 +287,7 @@ test('all scheduled blocks preserve register units, independent timestamps, and 
     const before = requests.length;
     await Promise.all([collector.poll(), collector.poll()]);
     const cycle = requests.slice(before);
-    if (index === 0) assert.deepEqual(cycle.shift(), [3,23,5]);
+    assert.deepEqual(cycle.shift(), [3,23,5], 'verify the inverter on each new socket');
     assert.deepEqual(cycle, [[4,0,39], secondary], 'cycle ' + index);
     t.mock.timers.tick(3000);
   }
@@ -325,7 +325,7 @@ test('all scheduled blocks preserve register units, independent timestamps, and 
   assert.equal(groups.grid.at, time(6));
   assert.equal(groups.codes.at, time(27));
   assert.equal(groups.energy.at, time(30));
-  assert.equal(groups.identity.at, time(0));
+  assert.equal(groups.identity.at, time(33));
 
   failGrid = true;
   await collector.poll();

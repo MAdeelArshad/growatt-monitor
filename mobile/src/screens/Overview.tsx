@@ -13,10 +13,12 @@ import {
 import {
   energyFreshMs,
   faultFreshMs,
+  longDate,
   observed,
   operatingState,
   within,
 } from '../../../web/format';
+import type { DeviceGroup } from '../model/useMonitor';
 import type { Equipment } from './Device';
 import { Chart } from './Chart';
 import {
@@ -26,7 +28,6 @@ import {
   reading,
   Row,
   s,
-  Stamp,
   useConnection,
   useData,
 } from './ui';
@@ -35,16 +36,19 @@ const equipment = [
   {
     id: 'solar',
     title: 'Solar input',
+    share: 0.44,
     image: require('../../../web/public/solar-array.png'),
   },
   {
     id: 'inverter',
     title: 'Inverter AC',
+    share: 0.263,
     image: require('./assets/inverter.png'),
   },
   {
     id: 'grid',
     title: 'Grid',
+    share: 0.297,
     image: require('../../../web/public/grid-tower.png'),
   },
 ] as const;
@@ -85,6 +89,7 @@ function FlowLink({
       onLayout={e => setWidth(e.nativeEvent.layout.width)}
       style={[o.track, active && o.onTrack]}
     >
+      {active && <View style={o.arrow} />}
       {active && !reduced && (
         <Animated.View
           style={[
@@ -105,9 +110,19 @@ function FlowLink({
     </View>
   );
 }
-function Flow({ open }: { open: (id: Equipment) => void }) {
-  const { sample } = useData();
-  const { live } = useConnection();
+interface FlowProps {
+  pvW: number | null;
+  acW: number | null;
+  gridHz: number | null;
+  live: boolean;
+  open: (id: Equipment) => void;
+}
+
+function power(watts: number | null) {
+  return watts == null ? '—' : (watts / 1000).toFixed(2);
+}
+
+function Flow({ open, pvW, acW, gridHz, live }: FlowProps) {
   const [reduced, setReduced] = useState(true);
   useEffect(() => {
     let mounted = true;
@@ -125,24 +140,37 @@ function Flow({ open }: { open: (id: Equipment) => void }) {
       sub.remove();
     };
   }, []);
-  const input = sample?.pvW ?? 0,
-    output = sample?.acW ?? 0;
-  const values = sample
-    ? [
-        (input / 1000).toFixed(2) + ' kW',
-        (output / 1000).toFixed(2) + ' kW',
-        sample.gridHz.toFixed(2) + ' Hz',
-      ]
-    : ['—', '—', '—'];
+  const values = [
+    pvW === null ? '—' : power(pvW) + ' kW',
+    acW === null ? '—' : power(acW) + ' kW',
+    gridHz === null ? '—' : gridHz.toFixed(2) + ' Hz',
+  ];
   return (
     <View style={o.flow}>
-      <View accessible={false} pointerEvents="none" style={o.wires}>
-        <FlowLink active={live && input > 0} watts={input} reduced={reduced} />
-        <FlowLink
-          active={live && output > 0}
-          watts={output}
-          reduced={reduced}
-        />
+      <View pointerEvents="none" style={o.landscape}>
+        <View style={o.sun}>
+          <Icon
+            name="sun"
+            size={27}
+            color={live && (pvW ?? 0) > 0 ? '#da9d30' : '#b3a386'}
+          />
+        </View>
+        <View style={o.wires}>
+          <View style={o.dc}>
+            <FlowLink
+              active={live && (pvW ?? 0) > 0}
+              watts={pvW ?? 0}
+              reduced={reduced}
+            />
+          </View>
+          <View style={o.ac}>
+            <FlowLink
+              active={live && (acW ?? 0) > 0}
+              watts={acW ?? 0}
+              reduced={reduced}
+            />
+          </View>
+        </View>
       </View>
       {equipment.map((item, i) => (
         <Pressable
@@ -150,14 +178,20 @@ function Flow({ open }: { open: (id: Equipment) => void }) {
           accessibilityRole="button"
           accessibilityLabel={'View ' + item.title + ' details, ' + values[i]}
           onPress={() => open(item.id)}
-          style={({ pressed }) => [o.meter, pressed && s.dim]}
+          style={({ pressed }) => [
+            { flex: item.share },
+            o.meter,
+            pressed && s.dim,
+          ]}
         >
-          <Image
-            resizeMode="contain"
-            accessible={false}
-            source={item.image}
-            style={o.machine}
-          />
+          <View style={[o.figure, { aspectRatio: 3.15 * item.share }]}>
+            <Image
+              resizeMode="contain"
+              accessible={false}
+              source={item.image}
+              style={o[item.id]}
+            />
+          </View>
           <View style={o.meterLabel}>
             <Text style={o.meterText}>{item.title}</Text>
             <Icon name="right" size={10} />
@@ -168,6 +202,217 @@ function Flow({ open }: { open: (id: Equipment) => void }) {
     </View>
   );
 }
+
+export function ElectricalReadings({
+  pvW,
+  acW,
+  gridHz,
+  phaseV,
+}: Pick<FlowProps, 'pvW' | 'acW' | 'gridHz'> & { phaseV: number | null }) {
+  return (
+    <>
+      <Row label="AC output" value={acW === null ? '—' : power(acW) + ' kW'} />
+      <Row label="PV input" value={pvW === null ? '—' : power(pvW) + ' kW'} />
+      <Row
+        label="Phase R voltage"
+        value={phaseV === null ? '—' : phaseV.toFixed(1) + ' V'}
+      />
+      <Row
+        label="Grid frequency"
+        value={gridHz === null ? '—' : gridHz.toFixed(2) + ' Hz'}
+      />
+    </>
+  );
+}
+
+export function OverviewHeading({ now }: { now: number }) {
+  return (
+    <View style={s.titleSpace}>
+      <Text accessibilityRole="header" style={s.title}>
+        Production overview
+      </Text>
+      <View style={s.inline}>
+        <Icon name="calendar" size={15} color={palette.muted} />
+        <Text style={s.small}>{longDate.format(now)}</Text>
+      </View>
+    </View>
+  );
+}
+
+export function readingValue(
+  group: DeviceGroup | undefined,
+  label: string,
+  unit: string,
+) {
+  const row = group?.rows.find(r => r.label === label && r.unit === unit);
+  return typeof row?.value === 'number' && Number.isFinite(row.value)
+    ? row.value
+    : null;
+}
+
+export function ProductionSummary({
+  heading,
+  stamp,
+  ratedKw,
+  energyTitle,
+  energyKwh,
+  energyStamp,
+  ...flow
+}: FlowProps & {
+  heading: string;
+  stamp: string;
+  ratedKw: number | null;
+  energyTitle: string;
+  energyKwh: number | null;
+  energyStamp: string;
+}) {
+  const capacity = ratedKw !== null && ratedKw > 0 ? ratedKw : null;
+  const utilization =
+    capacity !== null && flow.acW !== null
+      ? Math.max(0, flow.acW / (capacity * 10))
+      : null;
+  return (
+    <>
+      <View style={o.overview}>
+        <View style={s.inline}>
+          <Icon name="pulse" size={18} color={palette.ink} />
+          <Text accessibilityRole="header" style={o.outputLabel}>
+            {heading}
+          </Text>
+        </View>
+        <View style={o.powerRow}>
+          <Text style={o.power}>
+            {power(flow.acW)} <Text style={o.unit}>kW</Text>
+          </Text>
+          <View style={o.capacity}>
+            <Text style={o.capacityText}>
+              {capacity === null
+                ? 'Capacity unavailable'
+                : utilization === null
+                ? capacity + ' kW rated capacity'
+                : Math.round(utilization) + '% of ' + capacity + ' kW capacity'}
+            </Text>
+            {capacity !== null && (
+              <View style={o.bar}>
+                <View
+                  style={[
+                    o.utilization,
+                    {
+                      width: (Math.min(100, utilization ?? 0) +
+                        '%') as `${number}%`,
+                    },
+                  ]}
+                />
+              </View>
+            )}
+          </View>
+        </View>
+        <Text style={o.stamp}>{stamp}</Text>
+        <Flow {...flow} />
+      </View>
+      <View style={o.yieldCard}>
+        <View pointerEvents="none" style={o.rings}>
+          {[120, 160, 200, 240].map(size => (
+            <View
+              key={size}
+              style={[
+                o.ring,
+                { width: size, height: size, borderRadius: size / 2 },
+              ]}
+            />
+          ))}
+        </View>
+        <View style={o.yieldCopy}>
+          <View style={s.inline}>
+            <View style={o.sunBadge}>
+              <Icon name="sun" size={18} color={palette.gold} />
+            </View>
+            <Text accessibilityRole="header" style={o.energyTitle}>
+              {energyTitle}
+            </Text>
+          </View>
+          <Text style={o.energyStamp}>{energyStamp}</Text>
+        </View>
+        <Text style={o.energy}>
+          {energyKwh == null
+            ? '—'
+            : energyKwh.toLocaleString(undefined, {
+                minimumFractionDigits: 1,
+                maximumFractionDigits: 1,
+              })}{' '}
+          <Text style={o.energyUnit}>kWh</Text>
+        </Text>
+      </View>
+    </>
+  );
+}
+
+export function TemperatureTiles({
+  rows,
+  stamp,
+}: {
+  rows: DeviceGroup['rows'];
+  stamp: string;
+}) {
+  return (
+    <View style={s.gap}>
+      <View style={s.inline}>
+        <Icon name="temperature" size={16} />
+        <Text style={s.h3}>Temperatures</Text>
+      </View>
+      {rows.length > 0 && (
+        <View style={o.temperatures}>
+          {rows.map(row => (
+            <View
+              key={row.label}
+              accessible
+              accessibilityLabel={row.label + ', ' + reading(row)}
+              style={o.sensor}
+            >
+              <Text style={o.sensorLabel}>{row.label}</Text>
+              <Text style={o.temperature}>{reading(row)}</Text>
+            </View>
+          ))}
+        </View>
+      )}
+      <Text style={s.small}>{stamp}</Text>
+    </View>
+  );
+}
+
+export function OverviewCardTitle({
+  title,
+  action,
+  onPress,
+}: {
+  title: string;
+  action: string;
+  onPress: () => void;
+}) {
+  return (
+    <View style={s.between}>
+      <Text accessibilityRole="header" style={s.h2}>
+        {title}
+      </Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={title + ', ' + action}
+        onPress={onPress}
+        style={s.linkTouch}
+      >
+        <Text style={s.link}>{action} ›</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+function measurementStamp(at: string, now: number, live: boolean) {
+  return (
+    (live && within(at, now, energyFreshMs) ? 'Measured ' : 'Last recorded ') +
+    observed(at, now, true)
+  );
+}
+
 export function FaultSummary() {
   const { events, faultAt } = useData();
   const { now, live } = useConnection();
@@ -201,14 +446,27 @@ export function Overview({
   open: (id: Equipment) => void;
   toEvents: () => void;
 }) {
-  const { sample, groups, status } = useData();
-  const { now, live, label } = useConnection();
+  const { sample, groups, status, events } = useData();
+  const { now, live } = useConnection();
+  const meters = {
+    pvW: sample?.pvW ?? null,
+    acW: sample?.acW ?? null,
+    gridHz: sample?.gridHz ?? null,
+  };
   const inverter = groups.find(group => group.id === 'inverter');
   const sameDay =
     sample?.energyAt &&
     new Date(sample.energyAt).toDateString() === new Date(now).toDateString();
   const yieldToday = sameDay ? sample?.todayKwh : null;
-  const pct = sample ? Math.max(0, sample.acW / 100) : null;
+  const ratedKw = readingValue(
+    groups.find(group => group.id === 'nameplate'),
+    'Rated AC output',
+    'kW',
+  );
+  const sensors = ['Inverter', 'Power module', 'Boost converter'].map(label => {
+    const row = inverter?.rows.find(r => r.label === label + ' temperature');
+    return { label, value: row?.value ?? null, unit: row?.unit };
+  });
   const waiting =
     status === 'identity_mismatch'
       ? 'The logger reported a different inverter serial. Check the logger address in Device.'
@@ -219,18 +477,20 @@ export function Overview({
       : status === 'connecting'
       ? 'Connecting to the local logger…'
       : 'Waiting for the local logger on Wi-Fi.';
+  const hasOpenEvents = events.some(event => !event.endedAt);
+  const faultCard = (
+    <View style={s.card}>
+      <OverviewCardTitle
+        title="Faults & warnings"
+        action="View history"
+        onPress={toEvents}
+      />
+      <FaultSummary />
+    </View>
+  );
   return (
     <ScrollView contentContainerStyle={s.container} style={s.page}>
-      <View style={s.titleSpace}>
-        <Text accessibilityRole="header" style={s.title}>
-          Overview
-        </Text>
-        <Text style={s.body}>
-          {sample
-            ? 'Last local reading ' + observed(sample.at, now, true)
-            : 'Awaiting the first local reading'}
-        </Text>
-      </View>
+      <OverviewHeading now={now} />
       {!live && (
         <Note
           error={status === 'storage_error' || status === 'identity_mismatch'}
@@ -238,85 +498,33 @@ export function Overview({
           {waiting}
         </Note>
       )}
-      <View style={o.overview}>
-        <View style={o.output}>
-          <View style={s.between}>
-            <Text style={o.lightText}>
-              {live || !sample ? 'Current output' : 'Last recorded output'}
-            </Text>
-            <Text style={o.source}>Local logger · {label}</Text>
-          </View>
-          <Text style={o.power}>
-            {sample ? (sample.acW / 1000).toFixed(2) : '—'}{' '}
-            <Text style={o.unit}>kW</Text>
-          </Text>
-          <View style={o.capacity}>
-            <View
-              style={[
-                o.utilization,
-                { width: (Math.min(100, pct ?? 0) + '%') as `${number}%` },
-              ]}
-            />
-          </View>
-          <Text style={o.lightSmall}>
-            {pct === null
-              ? '10 kW rated capacity'
-              : Math.round(pct) + '% of 10 kW rated capacity'}
-          </Text>
-        </View>
-        <Flow open={open} />
-      </View>
-      <View style={s.card}>
-        <View style={s.inline}>
-          <Icon name="sun" />
-          <Text style={s.h2}>Energy today</Text>
-        </View>
-        <Text style={o.energy}>
-          {yieldToday == null
-            ? '—'
-            : yieldToday.toLocaleString(undefined, {
-                minimumFractionDigits: 1,
-                maximumFractionDigits: 1,
-              })}{' '}
-          <Text style={o.energyUnit}>kWh</Text>
-        </Text>
-        {yieldToday == null ? (
-          <Text style={s.small}>Awaiting today’s energy reading</Text>
-        ) : (
-          <Stamp
-            at={sample?.energyAt ?? null}
-            live={live}
-            now={now}
-            lifetime={energyFreshMs}
-          />
-        )}
-      </View>
-      <View style={s.card}>
-        <View style={s.between}>
-          <Text style={s.h2}>Faults &amp; warnings</Text>
-          <Pressable
-            accessibilityRole="button"
-            onPress={toEvents}
-            style={s.linkTouch}
-          >
-            <Text style={s.link}>View history</Text>
-          </Pressable>
-        </View>
-        <FaultSummary />
-      </View>
+      <ProductionSummary
+        heading={live || !sample ? 'Current output' : 'Last recorded output'}
+        stamp={
+          sample
+            ? 'Last local reading ' + observed(sample.at, now, true)
+            : 'Awaiting first local reading'
+        }
+        ratedKw={ratedKw}
+        energyTitle="Energy today"
+        energyKwh={yieldToday ?? null}
+        energyStamp={
+          yieldToday != null && sample?.energyAt
+            ? measurementStamp(sample.energyAt, now, live)
+            : 'Awaiting today’s energy reading'
+        }
+        {...meters}
+        open={open}
+        live={live}
+      />
+      {hasOpenEvents && faultCard}
       <Chart />
       <View style={s.card}>
-        <View style={s.between}>
-          <Text style={s.h2}>Inverter status</Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="View inverter details"
-            onPress={() => open('inverter')}
-            style={s.linkTouch}
-          >
-            <Text style={s.link}>Details</Text>
-          </Pressable>
-        </View>
+        <OverviewCardTitle
+          title="Inverter status"
+          action="Details"
+          onPress={() => open('inverter')}
+        />
         <Text
           style={[
             s.note,
@@ -328,27 +536,14 @@ export function Overview({
             ? (live ? '' : 'Last state · ') + operatingState(sample.state)
             : 'Awaiting operating state'}
         </Text>
-        <View style={s.inline}>
-          <Icon name="temperature" size={17} />
-          <Text style={s.h3}>Temperatures</Text>
-        </View>
-        <Stamp
-          at={inverter?.at ?? null}
-          live={live}
-          now={now}
-          lifetime={energyFreshMs}
+        <TemperatureTiles
+          rows={sensors}
+          stamp={
+            inverter?.at
+              ? measurementStamp(inverter.at, now, live)
+              : 'Awaiting temperature readings'
+          }
         />
-        <View>
-          {['Inverter', 'Power module', 'Boost converter'].map(sensor => (
-            <Row
-              key={sensor}
-              label={sensor}
-              value={reading(
-                inverter?.rows.find(r => r.label === sensor + ' temperature'),
-              )}
-            />
-          ))}
-        </View>
         <View>
           <Row
             label="Derating mode"
@@ -356,83 +551,127 @@ export function Overview({
               inverter?.rows.find(r => r.label === 'Derating mode'),
             )}
           />
-          <Row
-            label="Phase R voltage"
-            value={sample ? sample.phaseV.toFixed(1) + ' V' : '—'}
-          />
-          <Row
-            label="Grid frequency"
-            value={sample ? sample.gridHz.toFixed(2) + ' Hz' : '—'}
-          />
+          <ElectricalReadings {...meters} phaseV={sample?.phaseV ?? null} />
         </View>
       </View>
+      {!hasOpenEvents && faultCard}
     </ScrollView>
   );
 }
 const o = StyleSheet.create({
   overview: {
-    borderRadius: 21,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: '#dae6ef',
+    backgroundColor: '#e5f0fb',
+    backgroundImage:
+      'radial-gradient(ellipse at 86% 20%, #fff5d7 0%, transparent 42%), linear-gradient(110deg, #e7f2ff 0%, #e3effb 53%, #f1f4ee 100%)',
+    paddingHorizontal: 16,
+    paddingVertical: 14,
     overflow: 'hidden',
-    backgroundColor: palette.paper,
   },
-  output: { backgroundColor: palette.navy, padding: 21, gap: 7 },
-  lightText: { fontWeight: '600', fontSize: 17, color: 'white' },
-  source: { color: palette.gold, fontSize: 13, fontWeight: '600' },
-  lightSmall: { fontSize: 13, color: '#d7e5ef' },
+  outputLabel: { fontSize: 16, fontWeight: '600', color: palette.ink },
+  powerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 5,
+  },
   power: {
-    fontSize: 52,
-    lineHeight: 63,
-    letterSpacing: -2.2,
-    color: 'white',
+    fontSize: 48,
+    letterSpacing: -2.8,
+    color: '#152d4e',
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
   },
-  unit: { fontSize: 23, letterSpacing: 0, color: '#dbe8f0' },
-  capacity: {
+  unit: { fontSize: 21, letterSpacing: -0.8, fontWeight: '500' },
+  capacity: { flexGrow: 1, flexBasis: 116, maxWidth: 190, gap: 5 },
+  capacityText: { fontSize: 12, fontWeight: '500', color: '#3c5470' },
+  bar: {
     height: 4,
-    backgroundColor: '#425970',
-    borderRadius: 3,
-    width: '100%',
+    borderRadius: 4,
     overflow: 'hidden',
+    backgroundColor: '#c6d7e5',
   },
-  utilization: { height: 4, backgroundColor: palette.gold },
+  utilization: { height: 4, borderRadius: 4, backgroundColor: '#286da6' },
+  stamp: { fontSize: 11, color: '#465f78', marginTop: 3 },
   flow: {
+    width: '100%',
+    maxWidth: 410,
+    alignSelf: 'center',
     flexDirection: 'row',
-    paddingHorizontal: 6,
-    paddingTop: 15,
-    paddingBottom: 13,
-    backgroundColor: '#f7fafd',
+    marginTop: 5,
   },
+  landscape: { position: 'absolute', top: 0, width: '100%', aspectRatio: 3.15 },
+  sun: { position: 'absolute', left: '7%', top: 2 },
   wires: {
     position: 'absolute',
-    left: '19%',
-    right: '19%',
-    top: 53,
+    left: '38%',
+    right: '15%',
+    top: '75%',
     flexDirection: 'row',
   },
-  track: { height: 2, backgroundColor: palette.line, flex: 1 },
-  onTrack: { backgroundColor: '#8eb5d0' },
+  dc: { flex: 19 },
+  ac: { flex: 28 },
+  track: { height: 3, borderRadius: 3, backgroundColor: '#b8c8d2' },
+  onTrack: { backgroundColor: '#88b9c0' },
+  arrow: {
+    position: 'absolute',
+    left: '65%',
+    top: -2,
+    width: 7,
+    height: 7,
+    borderRightWidth: 2,
+    borderTopWidth: 2,
+    borderColor: '#277a8c',
+    transform: [{ rotate: '45deg' }],
+  },
   packet: {
     height: 6,
     width: 6,
     borderRadius: 3,
-    backgroundColor: palette.blue,
-    marginTop: -2,
+    backgroundColor: '#1d95a5',
+    marginTop: -1.5,
   },
-  meter: { flex: 1, alignItems: 'center', padding: 3, gap: 3 },
-  machine: { height: 65, width: '92%', maxWidth: 140 },
+  meter: { alignItems: 'center', minHeight: 44 },
+  figure: { width: '100%' },
+  solar: {
+    position: 'absolute',
+    left: 0,
+    bottom: '5%',
+    width: '100%',
+    height: '71%',
+  },
+  inverter: {
+    position: 'absolute',
+    alignSelf: 'center',
+    bottom: '12%',
+    width: '50%',
+    height: '47%',
+  },
+  grid: {
+    position: 'absolute',
+    right: '10%',
+    bottom: '4%',
+    width: '77%',
+    height: '90%',
+  },
   meterLabel: {
     flexDirection: 'row',
     gap: 1,
+    paddingHorizontal: 1,
     alignItems: 'center',
     justifyContent: 'center',
     marginTop: 3,
   },
   meterText: {
-    fontSize: 13,
-    color: palette.blue,
+    fontSize: 12,
+    color: '#315b7b',
     fontWeight: '600',
     flexShrink: 1,
+    textAlign: 'center',
   },
   meterValue: {
     fontSize: 15,
@@ -441,14 +680,75 @@ const o = StyleSheet.create({
     color: palette.ink,
     textAlign: 'center',
   },
+  yieldCard: {
+    borderRadius: 18,
+    overflow: 'hidden',
+    minHeight: 83,
+    paddingHorizontal: 18,
+    paddingVertical: 12,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    alignItems: 'center',
+    backgroundColor: '#192f4b',
+  },
+  rings: {
+    position: 'absolute',
+    width: 240,
+    height: 240,
+    top: -145,
+    right: -117,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  ring: { position: 'absolute', borderWidth: 1, borderColor: '#ffffff17' },
+  yieldCopy: { flexGrow: 1, flexBasis: 145, gap: 3 },
+  sunBadge: {
+    width: 27,
+    height: 27,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#ffda8221',
+  },
+  energyTitle: {
+    color: 'white',
+    fontWeight: '600',
+    fontSize: 15,
+    flexShrink: 1,
+  },
   energy: {
-    fontSize: 34,
-    fontWeight: '700',
-    color: palette.ink,
-    letterSpacing: -1,
+    fontSize: 32,
+    fontWeight: '600',
+    color: 'white',
+    letterSpacing: -1.3,
     fontVariant: ['tabular-nums'],
   },
-  energyUnit: { fontSize: 18, color: palette.muted, letterSpacing: 0 },
+  energyUnit: {
+    fontSize: 16,
+    fontWeight: '500',
+    letterSpacing: -0.3,
+    color: '#d1deeb',
+  },
+  energyStamp: { fontSize: 11, color: '#ccdae8' },
+  temperatures: { flexDirection: 'row', flexWrap: 'wrap', gap: 5 },
+  sensor: {
+    minWidth: 75,
+    flexBasis: '30%',
+    flexGrow: 1,
+    justifyContent: 'space-between',
+    gap: 5,
+    padding: 8,
+    borderRadius: 10,
+    backgroundColor: '#edf4fa',
+  },
+  sensorLabel: { fontSize: 12, color: palette.muted },
+  temperature: {
+    color: palette.ink,
+    fontSize: 20,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
   normal: {
     backgroundColor: palette.mint,
     color: palette.green,

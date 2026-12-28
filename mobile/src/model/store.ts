@@ -133,20 +133,39 @@ export class MonitorStore {
 
   select(target: Target | null) {
     return this.transaction(async tx => {
+      const previous = target ?? await setting<Target | null>(tx, '', 'target', null);
+      if (previous) await put(tx, previous.serial, 'loggerSetupDone', true);
       await put(tx, '', 'target', target);
       return target ? snapshot(tx, target.serial) : emptyReadings();
     });
+  }
+
+  preferences(serial: string) {
+    return this.transaction(async tx => {
+      const previous = await setting<Target | null>(tx, '', 'target', null);
+      const defaults = previous?.serial === serial
+        ? await setting(tx, '', 'expanded', {solar: true}) : {solar: true};
+      return {
+        counts: await setting<PanelCounts>(tx, serial, 'counts', {pv1: null, pv2: null}),
+        expanded: await setting<Record<string, boolean>>(tx, serial, 'expanded', defaults),
+        setupDone: await setting(tx, serial, 'loggerSetupDone', previous?.serial === serial),
+      };
+    });
+  }
+
+  deferSetup(serial: string) {
+    return this.transaction(tx => put(tx, serial, 'loggerSetupDone', true));
   }
 
   saveCounts(serial: string, counts: PanelCounts) {
     return this.transaction(tx => put(tx, serial, 'counts', counts));
   }
 
-  toggleSection(id: string) {
+  toggleSection(id: string, serial = '', defaults: Record<string, boolean> = {solar: true}) {
     return this.transaction(async tx => {
-      const before = await setting<Record<string, boolean>>(tx, '', 'expanded', {solar: true});
+      const before = await setting<Record<string, boolean>>(tx, serial, 'expanded', defaults);
       const expanded = {...before, [id]: !before[id]};
-      await put(tx, '', 'expanded', expanded);
+      await put(tx, serial, 'expanded', expanded);
       return expanded;
     });
   }

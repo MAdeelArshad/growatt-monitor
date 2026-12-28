@@ -19,7 +19,18 @@ import {
   type useGrowattCloud,
 } from '../cloud/useGrowattCloud';
 import { observed } from '../../../web/format';
-import { GroupCard, Rows } from './Device';
+import type { Equipment } from './Device';
+import { Chart } from './Chart';
+import {
+  ElectricalReadings,
+  OverviewCardTitle,
+  OverviewHeading,
+  ProductionSummary,
+  readingValue,
+  TemperatureTiles,
+} from './Overview';
+import { DeviceReport, EquipmentReport, type DeviceReportData } from './Device';
+import { cloudReportGroups } from './cloudReportGroups';
 import {
   Action,
   Brand,
@@ -27,6 +38,7 @@ import {
   Icon,
   Note,
   palette,
+  reading,
   Row,
   s,
   useData,
@@ -128,7 +140,7 @@ export function Account() {
           <Text style={s.body}>
             {choose
               ? 'Match the serial number on the inverter label to a device in your account.'
-              : 'Use the token from your Growatt owner account to find your inverter.'}
+              : 'Connect your Growatt account, then set up your home Wi-Fi logger.'}
           </Text>
         </View>
         {!!restoreError && <Note error>{restoreError}</Note>}
@@ -279,117 +291,170 @@ function reportTime(report: CloudReading, now: number) {
 export function CloudOverview({
   pair,
   details,
+  open,
+  toEvents,
   hasLocal,
 }: {
   pair: () => void;
   details: () => void;
+  open: (id: Equipment) => void;
+  toEvents: () => void;
   hasLocal: boolean;
 }) {
   const { cloud, cloudError, account } = useCloud();
-  const { status } = useData();
+  const { status, groups, since } = useData();
   const now = useContext(ClockContext);
+  const stamp = cloud ? reportTime(cloud, now) : 'Awaiting first cloud reading';
+  const grid = cloud?.groups.find(group => group.id === 'grid');
+  const output = cloud?.groups.find(group => group.id === 'output');
+  const state = cloud?.groups
+    .find(group => group.id === 'status')
+    ?.rows.find(row => row.label === 'Operating state');
+  const thermal = cloud?.groups.find(group => group.id === 'thermal');
+  const pvW = readingValue(output, 'Total PV input power', 'W');
+  const gridHz = readingValue(grid, 'Grid frequency', 'Hz');
+  const meters = { pvW, acW: cloud?.acW ?? null, gridHz };
+  const nameplate = hasLocal
+    ? groups.find(group => group.id === 'nameplate')
+    : undefined;
+  const alarms = cloud?.alarms;
   return (
     <ScrollView style={s.page} contentContainerStyle={s.container}>
-      <View style={s.titleSpace}>
-        <Text accessibilityRole="header" style={s.title}>
-          Overview
-        </Text>
-        <Text selectable style={s.body}>
-          Inverter {account?.serial}
-        </Text>
-      </View>
-      <View style={a.cloudHero}>
-        <View style={s.between}>
-          <Text style={a.heroHead}>Reported AC output</Text>
-          <Text style={a.cloudBadge}>Growatt Cloud</Text>
-        </View>
-        <Text style={a.power}>
-          {cloud?.acW == null ? '—' : (cloud.acW / 1000).toFixed(2)}{' '}
-          <Text style={a.unit}>kW</Text>
-        </Text>
-        <Text style={a.heroSmall}>
-          {cloud ? reportTime(cloud, now) : 'Awaiting first cloud reading'}
-        </Text>
-      </View>
+      <OverviewHeading now={now} />
       {!!cloudError && (
         <Note error>
           {cloudError}
           {cloud ? ' Showing the last saved cloud report.' : ''}
         </Note>
       )}
-      {cloud && (
-        <View style={s.card}>
-          <Text style={s.h2}>Cloud report</Text>
-          {cloud.todayKwh != null && (
-            <Row
-              label="Daily energy at last report"
-              value={cloud.todayKwh.toLocaleString() + ' kWh'}
-            />
-          )}
-          {cloud.totalKwh != null && (
-            <Row
-              label="Lifetime generation"
-              value={cloud.totalKwh.toLocaleString() + ' kWh'}
-            />
-          )}
-          <Row
-            label="Report received"
-            value={observed(cloud.receivedAt, now, true)}
-          />
-          <Action title="View reported details" secondary onPress={details} />
-        </View>
+      <ProductionSummary
+        heading="Reported AC output"
+        stamp={stamp}
+        ratedKw={readingValue(nameplate, 'Rated AC output', 'kW')}
+        energyTitle="Daily energy at last report"
+        energyKwh={cloud?.todayKwh ?? null}
+        energyStamp={
+          cloud?.todayKwh == null ? 'Daily energy unavailable' : stamp
+        }
+        {...meters}
+        open={open}
+        live={false}
+      />
+      {hasLocal && !!since && (
+        <Chart source="Local logger history saved on this phone" />
       )}
+      <View style={s.card}>
+        <OverviewCardTitle
+          title="Inverter status"
+          action="Details"
+          onPress={() => open('inverter')}
+        />
+        <Text style={s.note}>
+          {state?.value == null
+            ? 'Operating state unavailable'
+            : 'Reported state · ' + reading(state)}
+        </Text>
+        <TemperatureTiles
+          rows={thermal?.rows ?? []}
+          stamp={
+            thermal?.rows.length ? stamp : 'No reported temperature readings'
+          }
+        />
+        <View>
+          <ElectricalReadings
+            {...meters}
+            phaseV={readingValue(grid, 'Phase R voltage', 'V')}
+          />
+        </View>
+      </View>
+      <View style={s.card}>
+        <OverviewCardTitle
+          title="Faults & warnings"
+          action="View history"
+          onPress={toEvents}
+        />
+        <Text style={s.h3}>
+          {alarms == null
+            ? 'Cloud alarms unavailable'
+            : alarms.length === 0
+            ? 'No alarms reported for this date'
+            : alarms.length +
+              (alarms.length === 1 ? ' reported alarm' : ' reported alarms')}
+        </Text>
+        {!!cloud?.alarmDay && (
+          <Text style={s.small}>Plant date {cloud.alarmDay}</Text>
+        )}
+        {!!cloud?.alarmError && <Note error>{cloud.alarmError}</Note>}
+      </View>
+      <View style={s.card}>
+        <OverviewCardTitle
+          title="Cloud report"
+          action="Device details"
+          onPress={details}
+        />
+        <Row label="Inverter serial" value={account?.serial ?? '—'} />
+        <Row
+          label="Lifetime generation"
+          value={
+            cloud?.totalKwh == null
+              ? '—'
+              : cloud.totalKwh.toLocaleString() + ' kWh'
+          }
+        />
+        <Row
+          label="Report received"
+          value={
+            cloud
+              ? observed(cloud.receivedAt, now, true)
+              : 'Awaiting first report'
+          }
+        />
+      </View>
       <View style={s.card}>
         <Text style={s.h2}>Local Wi-Fi logger</Text>
         <Text style={s.body}>
           {hasLocal && status === 'identity_mismatch'
-            ? 'The logger at the saved address reported a different serial. Find your inverter again on its Wi-Fi network.'
+            ? 'The logger at the saved address reported a different serial. Check the address for this inverter on its Wi-Fi network.'
             : hasLocal
             ? 'The app reconnects to your verified logger when it is reachable on Wi-Fi.'
             : 'Connect to the logger on your home Wi-Fi for three-second power readings and detailed local history.'}
         </Text>
-        <Action title="Find on Wi-Fi" onPress={pair} />
+        <Action
+          title={hasLocal ? 'Update logger IP' : 'Find on Wi-Fi'}
+          onPress={pair}
+        />
       </View>
     </ScrollView>
   );
 }
-export function CloudDetails({ controls }: { controls: React.ReactNode }) {
+function useCloudDeviceReport(): DeviceReportData {
   const { cloud, cloudError, account } = useCloud();
   const now = useContext(ClockContext);
-  return (
-    <FlatList
-      contentContainerStyle={s.container}
-      style={s.page}
-      data={cloud?.groups ?? []}
-      keyExtractor={g => g.id}
-      renderItem={({ item }) => (
-        <GroupCard group={item}>
-          {!!item.source && <Text style={s.small}>{item.source}</Text>}
-          <Rows group={item} />
-        </GroupCard>
-      )}
-      ListHeaderComponent={
-        <View style={s.gap}>
-          <Text accessibilityRole="header" style={s.title}>
-            Device details
-          </Text>
-          <Text style={s.body}>Growatt Cloud · {account?.serial}</Text>
-          {!!cloud && (
-            <Text style={s.small}>
-              {reportTime(cloud, now)}
-            </Text>
-          )}
-          {!!cloudError && <Note error>{cloudError}</Note>}
-        </View>
-      }
-      ListEmptyComponent={
-        <Text style={s.body}>
-          Growatt has not returned device measurements.
-        </Text>
-      }
-      ListFooterComponent={<>{controls}</>}
-    />
-  );
+  const report = cloud && cloud.serial === account?.serial ? cloud : null;
+  const source = account ? 'Growatt Cloud · ' + account.serial : 'Growatt Cloud';
+  const time = report ? reportTime(report, now) : null;
+  return {
+    source,
+    cloud: true,
+    groups: cloudReportGroups(report, account?.serial),
+    groupTime: group => group.rows.length && group.id !== 'identity' ? time : null,
+    notice: (
+      <>
+        {!!cloudError && <Note error>{cloudError}</Note>}
+        {!report && <Text style={s.small}>Awaiting the first cloud report for this inverter.</Text>}
+      </>
+    ),
+  };
+}
+
+export function CloudDetails({ controls }: { controls: React.ReactNode }) {
+  const report = useCloudDeviceReport();
+  return <DeviceReport key={report.source} report={report} controls={controls} />;
+}
+
+export function CloudEquipmentDetails({ equipment }: { equipment: Equipment }) {
+  const report = useCloudDeviceReport();
+  return <EquipmentReport key={report.source} report={report} equipment={equipment} />;
 }
 export function CloudEvents() {
   const { cloud, cloudError } = useCloud();
@@ -457,21 +522,5 @@ const a = StyleSheet.create({
     borderRadius: 10,
     minHeight: 50,
   },
-  cloudHero: {
-    backgroundColor: palette.navy,
-    padding: 21,
-    borderRadius: 21,
-    gap: 7,
-  },
-  heroHead: { color: 'white', fontSize: 18, fontWeight: '600' },
-  cloudBadge: { color: palette.gold, fontWeight: '600', fontSize: 13 },
-  heroSmall: { color: '#d6e3ec', fontSize: 14 },
-  power: {
-    color: 'white',
-    fontWeight: '600',
-    fontSize: 52,
-    fontVariant: ['tabular-nums'],
-    letterSpacing: -2.2,
-  },
-  unit: { color: '#d6e3ec', fontSize: 23, letterSpacing: 0 },
+
 });
