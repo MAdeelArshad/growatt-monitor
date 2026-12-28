@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { HistoryPoint, HistoryRange, Sample } from '../server/types';
+import { createContext, useCallback, useEffect, useState } from 'react';
+import type { DeviceGroup, HistoryPoint, HistoryRange, Sample } from '../server/types';
 import { rangeStart, toPoints, type Point } from './plot';
+
+export interface DeviceData { groups: DeviceGroup[] }
+export const DeviceDataContext = createContext<{data: DeviceData | null; error: boolean}>({data: null, error: false});
 
 function usePoll<T>(path: string, interval: number, onData: (data: T) => void, onFailure: () => void) {
   useEffect(() => {

@@ -1,25 +1,37 @@
-import React from 'react';
+import React, { useContext, useState } from 'react';
 import { Activity, AlertTriangle, ArrowUpRight, Check, CircleAlert, CircleCheck, Cloud, CloudCheck,
-  Database, History, PlugZap, Radio, Server, ShieldCheck, Timer, Waves, Zap } from 'lucide-react';
+  Database, Gauge, History, PlugZap, Radio, Server, ShieldCheck, Timer, Waves, Zap } from 'lucide-react';
 import type { FaultEvent, Overview, Sample } from '../server/types';
 import { faultFreshMs, observed, operatingState, shortDate, within } from './format';
-import { useResource } from './data';
+import { DeviceDataContext, useResource } from './data';
+import { EquipmentPanel } from './EquipmentPanel';
+import { InverterTemperatures } from './InverterTemperatures';
+import { reading } from './DeviceReadings';
 import { describeCode } from './fault-codes';
 
 export function InverterStatus({sample, live}: {sample: Sample | null; live: boolean}) {
+  const [detailsOpen,setDetailsOpen] = useState(false);
+  const {data,error} = useContext(DeviceDataContext);
+  const inverter = data?.groups.find(group => group.id === 'inverter');
+  const derating = inverter?.rows.find(row => row.label === 'Derating mode');
   const normal = sample?.state === 1;
   const state = sample ? operatingState(sample.state) : 'Awaiting a reading';
   const Icon = sample?.state === 3 ? CircleAlert : normal ? CircleCheck : Timer;
   const tone = !sample || !live ? 'neutral' : normal ? 'green' : sample.state === 3 ? 'red' : 'amber';
   return <section className="card inverter-card" aria-labelledby="inverter-title">
-    <div className="section-title"><h2 id="inverter-title">Inverter status</h2><Activity size={19} className="muted-icon"/></div>
+    <div className="section-title"><h2 id="inverter-title">Inverter status</h2><button type="button" className="status-details" aria-haspopup="dialog" onClick={() => setDetailsOpen(true)}>Details <ArrowUpRight size={15}/></button></div>
     <div className={'state-strip ' + tone}><Icon size={20}/><strong>{sample && !live ? 'Last state · ' + state : state}</strong></div>
+    <InverterTemperatures group={inverter} delayed={error || !live}/>
+    {error && <p className="fetch-note" role="status">Inverter details could not refresh. Reconnecting…</p>}
     <dl className="readings">
+      <div><dt><Gauge/>Derating mode</dt><dd>{derating ? reading(derating) : '—'}</dd></div>
+      <div><dt><Activity/>AC output</dt><dd>{sample ? (sample.acW / 1000).toFixed(2) : '—'} <span>kW</span></dd></div>
       <div><dt><Zap/>PV input</dt><dd>{sample ? (sample.pvW / 1000).toFixed(2) : '—'} <span>kW</span></dd></div>
-      <div><dt><PlugZap/>Phase voltage</dt><dd>{sample ? sample.phaseV.toFixed(1) : '—'} <span>V</span></dd></div>
+      <div><dt><PlugZap/>Phase R voltage</dt><dd>{sample ? sample.phaseV.toFixed(1) : '—'} <span>V</span></dd></div>
       <div><dt><Waves/>Grid frequency</dt><dd>{sample ? sample.gridHz.toFixed(2) : '—'} <span>Hz</span></dd></div>
     </dl>
     <div className="device-model"><Server size={15}/><span>Growatt MOD 10KTL3-X</span></div>
+    {detailsOpen && <EquipmentPanel equipment="inverter" live={live} onDismiss={() => setDetailsOpen(false)}/>}
   </section>;
 }
 

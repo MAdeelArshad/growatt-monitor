@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { CalendarDays, Clock3, Cpu, History, LayoutDashboard, Radio, WifiOff } from 'lucide-react';
 import type { Overview } from '../server/types';
-import { useResource } from './data';
+import { DeviceDataContext, useResource, type DeviceData } from './data';
 import { longDate, observed, powerFreshMs, within } from './format';
 import { ProductionSummary } from './PlantSummary';
 import { ProductionChart } from './ProductionChart';
@@ -21,6 +21,7 @@ function currentView(): keyof typeof titles {
 function App() {
   const [view, setView] = useState(currentView);
   const [now, setNow] = useState(Date.now);
+  const device = useResource<DeviceData>('/api/device', 3000);
   const heading = useRef<HTMLHeadingElement>(null);
   const {data: overview, error} = useResource<Overview>('/api/overview', 3000);
   useEffect(() => {
@@ -53,7 +54,7 @@ function App() {
   const Icon = fresh || connecting ? Radio : WifiOff;
   const faultProps = {overview, now, navigate, error};
   const active = !!overview?.faults.length;
-  return <>
+  return <DeviceDataContext.Provider value={device}>
     <a className="skip-link" href="#content">Skip to content</a>
     <header className="site-header"><div className="header-inner">
       <a className="brand" href="/" onClick={navigate} aria-label="Growatt Monitor overview">
@@ -87,7 +88,7 @@ function App() {
       </>}
       <footer className="page-footer"><span><Radio size={14}/>ShineWiFi-X logger</span><span>Modbus TCP · Unit 1</span></footer>
     </main>
-  </>;
+  </DeviceDataContext.Provider>;
 }
 
 createRoot(document.getElementById('root')!).render(<App/>);

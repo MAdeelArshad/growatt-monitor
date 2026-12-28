@@ -1,0 +1,55 @@
+.equipment-dialog {
+  border: 1px solid var(--line); border-radius: 18px; padding: 0; margin: auto; color: var(--ink);
+  background: white; width: min(510px, calc(100% - 32px)); max-width: none; max-height: none;
+  box-shadow: 0 20px 80px #10273d30; overflow: visible;
+}
+.equipment-dialog::backdrop { background: #112c435c; }
+body:has(.equipment-dialog[open]) { overflow: hidden; }
+.equipment-sheet { display: flex; flex-direction: column; max-height: min(80dvh, 760px); }
+.equipment-header { display: flex; align-items: center; gap: 14px; padding: 20px 24px 16px; border-bottom: 1px solid var(--line); }
+.equipment-photo { width: 48px; height: 54px; object-fit: contain; }
+.equipment-header h2 { font-size: 24px; line-height: 1.2; letter-spacing: -.035em; margin: 0; }
+.equipment-header p { color: var(--muted); margin: 3px 0 0; font-size: 14px; }
+.equipment-close {
+  display: grid; place-items: center; flex: none; height: 44px; width: 44px; margin-left: auto;
+  border-radius: 50%; border: 1px solid var(--line); color: var(--ink); background: #f6f9fb; cursor: pointer;
+}
+.equipment-close:hover { background: #e8f1f8; }
+.equipment-body { padding: 0 24px 18px; overflow: auto; overscroll-behavior: contain; }
+.equipment-section { margin: 20px 0 0; }
+.equipment-section-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
+.equipment-section h3 { font-size: 16px; letter-spacing: -.025em; margin: 0; }
+.equipment-time { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; color: var(--muted); font-size: 11px; }
+.equipment-time.delayed { color: #885215; }
+.equipment-section .measurements, .equipment-section .phase-matrix { margin-top: 9px; }
+.equipment-wait { color: var(--muted); font-size: 14px; }
+.temperature-readings { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 10px 0 0; }
+.temperature-readings > div { background: #edf4fa; border-radius: 10px; padding: 10px 12px; }
+.temperature-readings dt { font-size: 12px; color: var(--muted); }
+.temperature-readings dd { font-size: clamp(18px, 4.5vw, 24px); font-weight: 650; margin: 3px 0 0; font-variant-numeric: tabular-nums; }
+@media (max-width: 560px) {
+  .equipment-dialog { width: 100%; margin: auto 0 0; border-radius: 18px 18px 0 0; box-sizing: border-box; }
+  .equipment-sheet { max-height: 86dvh; padding-bottom: env(safe-area-inset-bottom); }
+  .equipment-header { padding: 16px 16px 12px; }
+  .equipment-body { padding: 0 16px 18px; }
+  .temperature-readings { gap: 5px; }
+  .temperature-readings > div { padding: 9px 6px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .equipment-dialog[open] { animation: equipment-appear 150ms ease-out; }
+  @keyframes equipment-appear { from { opacity: .5; transform: translateY(5px); } }
+}
+.inverter-card { container-type: inline-size; }
+.inverter-card .thermal-section { margin: 9px 0 8px; }
+.inverter-card .temperature-readings > div { padding: 8px; }
+.inverter-card .temperature-readings dd { font-size: clamp(17px, 6cqi, 22px); }
+.inverter-card .temperature-readings dt { min-height: 2.5em; line-height: 1.25; align-items: flex-start; }
+.inverter-card .readings > div { padding: 7px 0; }
+.status-details { display: inline-flex; align-items: center; gap: 3px; padding: 5px; border: 0; background: transparent; color: #245f9f; cursor: pointer; font-size: 13px; font-weight: 600; min-height: 36px; }
+.status-details:hover { text-decoration: underline; }
+@container (max-width: 240px) {
+  .inverter-card .temperature-readings { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .inverter-card .temperature-readings > div { display: flex; align-items: center; justify-content: space-between; padding: 5px 8px; }
+  .inverter-card .temperature-readings dt { min-height: 0; }
+  .inverter-card .temperature-readings dd { margin: 0; }
+}
