@@ -192,7 +192,7 @@ export class MonitorController {
       // to the foreground. Resolve the selected serial after that write finishes.
       const {target} = this.state;
       if (!target || target.serial !== this.accountSerial) return;
-      this.update({status: this.state.sample ? 'stale' : 'connecting', progress: null});
+      this.update({status: 'connecting', progress: null});
       await this.network.monitor(target, signal, async next => {
         if (signal.aborted) return;
         if (next.sample || next.groups?.length || next.codes) {
@@ -203,8 +203,7 @@ export class MonitorController {
         }
         if (signal.aborted) return;
         if (next.status) {
-          const reconnecting = next.status === 'connecting' && this.state.sample;
-          this.update({status: reconnecting ? 'stale' : next.status});
+          this.update({status: next.status});
         }
         if (this.state.status === 'live' && this.state.sample) this.freshness(this.state.sample.at);
       });

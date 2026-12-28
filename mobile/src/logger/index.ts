@@ -154,6 +154,7 @@ const emptyEnergy: Energy = {todayKwh: null, energyAt: null};
 export async function monitor(target: Target, signal: AbortSignal, onUpdate: (update: LoggerUpdate) => Promise<void>) {
   checkSerial(target.serial);
   const schedule = new Schedule();
+  let retryDelay = POWER_INTERVAL;
   let identifiedOn: string | undefined;
   let energy = emptyEnergy;
   try {
@@ -225,7 +226,14 @@ export async function monitor(target: Target, signal: AbortSignal, onUpdate: (up
         update.groups = groups;
       }
       await onUpdate(update);
-      await pause(deadline - nowMs(), signal);
+      if (update.sample) {
+        retryDelay = POWER_INTERVAL;
+        await pause(deadline - nowMs(), signal);
+      } else {
+        // After a failed read, leave time for a sleeping or busy logger to recover.
+        await pause(retryDelay, signal);
+        retryDelay = Math.min(60_000, retryDelay * 2);
+      }
     }
   } catch (error) {
     if (!signal.aborted) {

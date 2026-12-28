@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState } from 'react';
+import { reportedPower } from '../cloud/reportPower';
 import {
   FlatList,
   Keyboard,
@@ -282,7 +283,7 @@ export function Account() {
     </KeyboardAvoidingView>
   );
 }
-function reportTime(report: CloudReading, now: number) {
+function reportTime(report: Pick<CloudReading, 'at' | 'plantTime'>, now: number) {
   if (report.plantTime) return 'Plant time ' + report.plantTime;
   if (report.at) return 'Measured ' + observed(report.at, now, true);
   return 'Measurement time unavailable';
@@ -301,9 +302,10 @@ export function CloudOverview({
   toEvents: () => void;
   hasLocal: boolean;
 }) {
-  const { cloud, cloudError, account } = useCloud();
+  const { cloud, cloudError, cloudRetryAt, account } = useCloud();
   const { status, groups, since } = useData();
   const now = useContext(ClockContext);
+  const power = reportedPower(cloud);
   const stamp = cloud ? reportTime(cloud, now) : 'Awaiting first cloud reading';
   const grid = cloud?.groups.find(group => group.id === 'grid');
   const output = cloud?.groups.find(group => group.id === 'output');
@@ -322,14 +324,14 @@ export function CloudOverview({
     <ScrollView style={s.page} contentContainerStyle={s.container}>
       <OverviewHeading now={now} />
       {!!cloudError && (
-        <Note error>
+        <Note error={!cloudRetryAt}>
           {cloudError}
           {cloud ? ' Showing the last saved cloud report.' : ''}
         </Note>
       )}
       <ProductionSummary
-        heading="Reported AC output"
-        stamp={stamp}
+        heading={cloud?.lastPower ? 'Last reported AC output' : 'Reported AC output'}
+        stamp={power ? reportTime(power, now) : 'No measured power available'}
         ratedKw={readingValue(nameplate, 'Rated AC output', 'kW')}
         energyTitle="Daily energy at last report"
         energyKwh={cloud?.todayKwh ?? null}
@@ -337,6 +339,7 @@ export function CloudOverview({
           cloud?.todayKwh == null ? 'Daily energy unavailable' : stamp
         }
         {...meters}
+        acW={power?.acW ?? null}
         open={open}
         live={false}
       />
@@ -428,7 +431,7 @@ export function CloudOverview({
   );
 }
 function useCloudDeviceReport(): DeviceReportData {
-  const { cloud, cloudError, account } = useCloud();
+  const { cloud, cloudError, cloudRetryAt, account } = useCloud();
   const now = useContext(ClockContext);
   const report = cloud && cloud.serial === account?.serial ? cloud : null;
   const source = account ? 'Growatt Cloud · ' + account.serial : 'Growatt Cloud';
@@ -440,7 +443,7 @@ function useCloudDeviceReport(): DeviceReportData {
     groupTime: group => group.rows.length && group.id !== 'identity' ? time : null,
     notice: (
       <>
-        {!!cloudError && <Note error>{cloudError}</Note>}
+        {!!cloudError && <Note error={!cloudRetryAt}>{cloudError}</Note>}
         {!report && <Text style={s.small}>Awaiting the first cloud report for this inverter.</Text>}
       </>
     ),
@@ -457,7 +460,7 @@ export function CloudEquipmentDetails({ equipment }: { equipment: Equipment }) {
   return <EquipmentReport key={report.source} report={report} equipment={equipment} />;
 }
 export function CloudEvents() {
-  const { cloud, cloudError } = useCloud();
+  const { cloud, cloudError, cloudRetryAt } = useCloud();
   return (
     <FlatList
       contentContainerStyle={s.container}
@@ -475,7 +478,7 @@ export function CloudEvents() {
             Growatt Cloud alarms
             {cloud?.alarmDay ? ' for ' + cloud.alarmDay : ''}
           </Text>
-          {!!cloudError && <Note error>{cloudError}</Note>}
+          {!!cloudError && <Note error={!cloudRetryAt}>{cloudError}</Note>}
           {!!cloud?.alarmError && <Note error>{cloud.alarmError}</Note>}
         </View>
       }

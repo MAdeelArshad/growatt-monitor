@@ -37,6 +37,7 @@ export interface CloudReading {
   alarmDay: string | null;
   alarmError: string | null;
   alarmRetryAt?: number;
+  lastPower?: {acW: number; at: string | null; plantTime: string | null};
 }
 type Json = Record<string, unknown>;
 function object(v: unknown): Json {

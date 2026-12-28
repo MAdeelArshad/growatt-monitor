@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 import * as Keychain from 'react-native-keychain';
+import { cloudPollInterval as interval, preservePower } from './reportPower';
 import type { Sample } from '../../../server/types';
 import type { Target } from '../logger';
 import {
@@ -24,7 +25,7 @@ export { loginUrl } from './api';
 export type { Region, CloudReading, CloudDevice } from './api';
 
 const service = 'com.madeelarshad.growattmonitor.cloud.v1';
-const interval = 5 * 60_000;
+
 interface Session {
   region: Region;
   serial: string;
@@ -67,6 +68,7 @@ export function useGrowattCloud(
   );
   const [now, setNow] = useState(Date.now);
   const [loginLimit, setLoginLimit] = useState(0);
+  const [cloudRetryAt, setCloudRetryAt] = useState<number | null>(null);
   const generation = useRef(0);
   const draft = useRef<{ region: Region; token: string } | null>(null);
   const auth = useRef<AbortController | null>(null);
@@ -124,9 +126,10 @@ export function useGrowattCloud(
         if (active) setReady(true);
       }
     })();
-    const listener = AppState.addEventListener('change', state =>
-      setForeground(state === 'active'),
-    );
+    const listener = AppState.addEventListener('change', state => {
+      if (state === 'active') setNow(Date.now());
+      setForeground(state === 'active');
+    });
     return () => {
       active = false;
       auth.current?.abort();
@@ -168,8 +171,10 @@ export function useGrowattCloud(
       active = false;
     };
   }, [session]);
+  const checkingLocal = !!session && localTarget?.serial === session.serial && localStatus === 'connecting';
   useEffect(() => {
-    if (!session || local || !foreground) return;
+    if (!session || local || checkingLocal || !foreground) return;
+    let priorReport: CloudReading | null = null;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const version = generation.current,
@@ -185,7 +190,8 @@ export function useGrowattCloud(
       }
       state.due = Date.now() + interval;
       try {
-        const result = await cloudReading(
+        setCloudRetryAt(null);
+        const report = await cloudReading(
           current.region,
           current.token,
           current.serial,
@@ -194,6 +200,8 @@ export function useGrowattCloud(
           current.family,
         );
         if (controller.signal.aborted || version !== generation.current) return;
+        const result = preservePower(report, priorReport);
+        priorReport = result;
         state.failures = 0;
         setCloud(result);
         setCloudError(null);
@@ -217,6 +225,7 @@ export function useGrowattCloud(
         setCloudError(reason(err));
         if (err instanceof GrowattRateLimitError) {
           state.due = Math.max(state.due, err.retryAt);
+          setCloudRetryAt(state.due);
           await saveRetryAfter(key, state.due).catch(() =>
             setCloudError(
               reason(err) + ' The phone could not save this retry time.',
@@ -238,10 +247,15 @@ export function useGrowattCloud(
       .then(([saved, retryAt]) => {
         if (controller.signal.aborted) return;
         throttle.current.due = Math.max(throttle.current.due, retryAt);
-        if (retryAt > Date.now())
+        if (retryAt > Date.now()) {
+          setCloudRetryAt(throttle.current.due);
           setCloudError(new GrowattRateLimitError(retryAt).message);
+        }
         if (saved) {
-          const last = Date.parse(JSON.parse(saved).receivedAt);
+          const cached: CloudReading = JSON.parse(saved);
+          if (cached.serial !== session.serial) return;
+          priorReport = cached;
+          const last = Date.parse(cached.receivedAt);
           if (Number.isFinite(last) && last <= Date.now())
             throttle.current.due = Math.max(
               throttle.current.due,
@@ -257,7 +271,7 @@ export function useGrowattCloud(
       controller.abort();
       clearTimeout(timer);
     };
-  }, [session, local, foreground, enqueue]);
+  }, [session, local, checkingLocal, foreground, enqueue]);
   const authenticate = async (region: Region, tokenInput: string) => {
     const token = tokenInput.trim();
     if (!token || /[\s\r\n]/.test(token) || token.length > 2048)
@@ -316,6 +330,7 @@ export function useGrowattCloud(
       throttle.current = { key: '', due: 0, failures: 0 };
       setCloud(null);
       setCloudError(null);
+      setCloudRetryAt(null);
       setSession(next);
       setRestoreError(null);
       draft.current = null;
@@ -327,6 +342,7 @@ export function useGrowattCloud(
       await Keychain.resetGenericPassword({ service });
       generation.current++;
       draft.current = null;
+      setCloudRetryAt(null);
       setSession(null);
       setDevices([]);
       setCloud(null);
@@ -349,7 +365,10 @@ export function useGrowattCloud(
     select,
     signOut,
     cloud: session && cloud?.serial === session.serial ? cloud : null,
-    cloudError,
+    cloudError: cloudRetryAt
+      ? 'Growatt Cloud limited requests. Automatic retry after ' + new Date(cloudRetryAt).toLocaleTimeString() + '.'
+      : cloudError,
+    cloudRetryAt,
     source,
     restoreError,
     loginRetryAt: loginLimit > now ? loginLimit : null,

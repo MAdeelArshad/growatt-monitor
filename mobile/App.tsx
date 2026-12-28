@@ -16,6 +16,7 @@ import {
 } from '@react-navigation/native-stack';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { useMonitor } from './src/model/useMonitor';
+import { reportedPower, recentReport } from './src/cloud/reportPower';
 import { useGrowattCloud } from './src/cloud/useGrowattCloud';
 import {
   Account,
@@ -168,22 +169,26 @@ function Connections({ pair }: { pair: () => void }) {
 function Home({ navigation }: Screen<'Monitor'>) {
   const local = useData();
   const remote = useCloud();
-  const { live } = useConnection();
+  const { live, now } = useConnection();
   const [tab, setTab] = useState<Tab>('overview');
   const [choice, setChoice] = useState<SourceChoice>('auto');
   const matches =
     !!remote.account && local.target?.serial === remote.account.serial;
   const autoLocal = matches && live && remote.source === 'local';
   const hasSaved = matches && (!!local.sample || local.groups.length > 0);
-  const savedIsBest = remote.cloud
-    ? !!remote.cloudError && newerMeasurement(local.sample?.at, remote.cloud.at)
-    : !!local.sample ||
-      local.groups.some(group => group.at && group.rows.length);
+  const cloudPower = reportedPower(remote.cloud);
+  const freshCloud = recentReport(cloudPower?.at, now);
+  const checkingLocal = matches && local.status === 'connecting';
+  const noFreshReadings = !autoLocal && !checkingLocal && !freshCloud &&
+    (!!remote.cloud || !!remote.cloudError || (matches && local.status === 'stale'));
+  const savedIsBest = cloudPower
+    ? (!freshCloud || !!remote.cloudError) && newerMeasurement(local.sample?.at, cloudPower.at)
+    : !!local.sample || local.groups.some(group => group.at && group.rows.length);
   const showLocal =
     autoLocal ||
     (hasSaved && (choice === 'local' || (choice === 'auto' && savedIsBest)));
   const localNotice = remote.cloudError
-    ? 'Growatt Cloud could not refresh. ' + remote.cloudError
+    ? (remote.cloudRetryAt ? '' : 'Growatt Cloud could not refresh. ') + remote.cloudError
     : !remote.cloud
     ? 'Checking Growatt Cloud for a report…'
     : null;
@@ -210,6 +215,17 @@ function Home({ navigation }: Screen<'Monitor'>) {
           <Text style={app.statusText}>{sourceLabel}</Text>
         </View>
       </View>
+      {checkingLocal && <Text style={app.connectionNote}>Checking local Wi-Fi logger…</Text>}
+      {noFreshReadings && (
+        <View style={app.offline}>
+          <Text style={s.h3}>No fresh readings</Text>
+          <Text style={s.small}>
+            {matches
+              ? 'Checking the saved Wi-Fi logger automatically. Growatt Cloud is the backup.'
+              : 'Waiting for a new measurement from Growatt Cloud.'}
+          </Text>
+        </View>
+      )}
       {hasSaved && !autoLocal && (
         <View style={app.sources}>
           {sources.map(item => (
@@ -229,7 +245,7 @@ function Home({ navigation }: Screen<'Monitor'>) {
         </View>
       )}
       {showLocal && !autoLocal && localNotice && (
-        <Note error={!!remote.cloudError}>{localNotice}</Note>
+        <Note error={!!remote.cloudError && !remote.cloudRetryAt}>{localNotice}</Note>
       )}
       {tab === 'overview' ? (
         showLocal ? (
@@ -412,6 +428,8 @@ const app = StyleSheet.create({
   dot: { width: 7, height: 7, borderRadius: 4, backgroundColor: palette.blue },
   green: { backgroundColor: palette.green },
   statusText: { fontSize: 13, fontWeight: '600', color: palette.ink },
+  connectionNote: { color: palette.muted, paddingHorizontal: 18, paddingVertical: 6 },
+  offline: { backgroundColor: palette.wash, paddingHorizontal: 18, paddingVertical: 9, gap: 2 },
   nav: {
     backgroundColor: palette.paper,
     flexDirection: 'row',

@@ -16,7 +16,11 @@ This React Native app monitors a Growatt MOD 10KTL3-X with a ShineWiFi-X logger.
 | Away or logger unavailable | The last report uploaded to Growatt, requested at five-minute intervals. The report time is in the plant's time zone when supplied by the server. Delayed uploads remain delayed. |
 | Both sources unavailable | Previously saved data for the selected inverter, identified by source and timestamp. An installation that has never collected anything has no offline history. |
 
-On a local reconnect the phone checks the inverter serial. If the router assigns a new address, choose **Device → Connections → Update logger IP**. Enter the new address or search again. The phone verifies the serial before replacing the saved address. A valid local reading takes priority as soon as collection resumes. Cloud requests time out and retry with backoff. A failed alarm request leaves the available power data visible.
+Whenever the app opens or returns from the background, it immediately checks the paired logger at its saved Wi-Fi address and verifies the inverter serial. Failed power reads retry after 3, 6, 12, 24, 48, then 60 seconds while the app is open. A successful read restores the normal three-second cadence.
+
+If the local source is unavailable and the cloud has no power measurement with a verifiable time in the past 15 minutes, the app shows **No fresh readings**. Measured zero is preserved. A missing reading leaves a gap. Saved power keeps its measurement time, even when the server returns the same report again or omits power. The app cannot determine the cause of an outage from silence alone.
+
+If the router assigns a new address, choose **Device → Connections → Update logger IP**. Enter the new address or search again. The phone verifies the serial before replacing the saved address. A valid local reading takes priority as soon as collection resumes. Cloud requests time out and retry with backoff. A failed alarm request leaves the available power data visible.
 
 The phone records local samples and observed fault transitions in SQLite while the app is active. Switching apps, locking the screen or closing the app can leave gaps. The Events tab distinguishes locally observed faults from Growatt alarms for the date of the cloud report. For unattended recording, the existing Mac collector can keep its own history separately.
 

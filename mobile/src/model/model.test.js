@@ -173,7 +173,7 @@ test('background aborts scans and samples, and switching serials waits for teard
     monitor.setForeground(true);
     await turn();
     expect(runs).toHaveLength(2);
-    expect(monitor.snapshot().status).toBe('stale');
+    expect(monitor.snapshot().status).toBe('connecting');
     monitor.setAccountSerial(second.serial);
     await monitor.connect(second);
     await turn();
@@ -279,7 +279,7 @@ test('a remembered logger waits for its account, and changing or clearing the ac
     await expect(connecting).rejects.toMatchObject({name: 'AbortError'});
     await turn();
     expect(active.map(run => run.target)).toEqual([first]);
-    expect(monitor.snapshot()).toMatchObject({target: first, status: 'stale', sample: {at}});
+    expect(monitor.snapshot()).toMatchObject({target: first, status: 'connecting', sample: {at}});
 
     monitor.setAccountSerial(null);
     expect(active[0].signal.aborted).toBe(true);

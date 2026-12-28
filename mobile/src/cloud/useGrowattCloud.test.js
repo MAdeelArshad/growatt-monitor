@@ -163,3 +163,32 @@ test('persists a server cooldown on the phone and rejects another sign-in before
   });
   expect(result.loginRetryAt).toBeNull();
 });
+
+test('foreground local check defers the cloud and respects the saved cooldown until an automatic retry', async () => {
+  const retryAt = Date.now() + 9 * 60_000;
+  Keychain.getGenericPassword.mockResolvedValue({password: JSON.stringify({region:'global', serial, token:'fixture'})});
+  cache.readCloudCache.mockResolvedValue(null);
+  cache.readRetryAfter.mockImplementation(async key => key === 'login' ? 0 : retryAt);
+  api.cloudReading.mockResolvedValue({serial, at:null, receivedAt:new Date().toISOString(), groups:[], acW:0});
+  await act(async () => { root = TestRenderer.create(<Probe status="connecting" />); });
+  expect(api.cloudReading).not.toHaveBeenCalled();
+  await act(async () => { root.update(<Probe status="stale" />); });
+  expect(result.cloudError).toContain('Automatic retry after');
+  expect(result.cloudRetryAt).toBe(retryAt);
+  await act(async () => { await jest.advanceTimersByTimeAsync(9 * 60_000 - 1); });
+  expect(api.cloudReading).not.toHaveBeenCalled();
+  await act(async () => { await jest.advanceTimersByTimeAsync(1); });
+  expect(api.cloudReading).toHaveBeenCalledTimes(1);
+  expect(result.cloudRetryAt).toBeNull();
+});
+
+test('a partial overnight report keeps the last measured watts and their original timestamp', async () => {
+  const saved = {serial, acW: 0, at: new Date(Date.now()-3600000).toISOString(), plantTime: null,
+    receivedAt: new Date(Date.now()-3600000).toISOString(), groups: []};
+  Keychain.getGenericPassword.mockResolvedValue({password: JSON.stringify({region:'global', serial, token:'fixture'})});
+  cache.readCloudCache.mockResolvedValue(JSON.stringify(saved));
+  api.cloudReading.mockResolvedValue({...saved, acW:null, at:new Date().toISOString(), receivedAt:new Date().toISOString()});
+  await act(async () => { root = TestRenderer.create(<Probe />); });
+  expect(result.cloud.lastPower).toEqual({acW:0, at:saved.at, plantTime:null});
+  expect(JSON.parse(cache.writeCloudCache.mock.lastCall[2]).lastPower).toEqual(result.cloud.lastPower);
+});

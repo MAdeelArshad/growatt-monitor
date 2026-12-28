@@ -83,6 +83,7 @@ function remote(): ReturnType<typeof useGrowattCloud> {
     source: 'waiting',
     cloud: null,
     cloudError: null,
+    cloudRetryAt: null,
     restoreError: null,
     loginRetryAt: null,
   };
@@ -331,4 +332,29 @@ test('solar starts open, averages measured string watts and saves validated pane
     await button('Save counts').props.onPress();
   });
   expect(model.saveCounts).toHaveBeenCalledWith({ pv1: 5, pv2: null });
+});
+
+test('overnight shows the newer saved local sample even when Growatt successfully returns an old report', async () => {
+  const model = monitor(), cloud = remote();
+  const time = Date.now();
+  const at = new Date(time - 3600000).toISOString();
+  model.target = {serial, host: '192.168.1.42'};
+  model.status = 'stale';
+  model.sample = {at, acW: 321, pvW: 325, phaseV: 231, gridHz: 50, state: 1, energyAt: at, todayKwh: 15};
+  cloud.account = {serial, region:'global'};
+  cloud.source = 'cloud';
+  cloud.cloud = {
+    serial, at: new Date(time - 7200000).toISOString(), plantTime: null, receivedAt: new Date(time).toISOString(),
+    acW: 654, todayKwh: 12, totalKwh: null, groups: [], alarms: null, alarmDay: null, alarmError: null,
+  };
+  jest.mocked(useMonitor).mockReturnValue(model);
+  jest.mocked(useGrowattCloud).mockReturnValue(cloud);
+  await render(<App />);
+  expect(hasText('No fresh readings')).toBe(true);
+  expect(hasText('Last local reading ' + observed(at, time, true))).toBe(true);
+  expect(hasText('Last recorded output')).toBe(true);
+  cloud.cloud.at = new Date(time - 120000).toISOString();
+  await act(async () => tree.update(<App />));
+  expect(hasText('No fresh readings')).toBe(false);
+  expect(hasText('Reported AC output')).toBe(true);
 });

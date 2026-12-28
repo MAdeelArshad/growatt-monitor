@@ -305,3 +305,27 @@ test('preserves confirmed power through optional failure and rechecks the origin
   expect(sockets.every(socket => socket.destroyed)).toBe(true);
   expect(jest.getTimerCount()).toBe(0);
 });
+
+test('an offline logger backs off without creating readings, then resumes three-second reads', async () => {
+  jest.useFakeTimers();
+  const controller = new AbortController();
+  let online = false;
+  const updates = [];
+  const {sockets} = simulatedLogger(({socket, frame}) => socket.emit('data', frame), (socket, ready) => {
+    if (online) ready();
+    else socket.emit('error', new Error('Unavailable'));
+  });
+  const running = monitor({host, serial}, controller.signal, async update => { updates.push(update); });
+  try {
+    await jest.advanceTimersByTimeAsync(62_000);
+    expect(sockets.length).toBeLessThanOrEqual(6);
+    expect(updates.filter(u => u.sample || u.codes)).toHaveLength(0);
+    online = true;
+    await jest.advanceTimersByTimeAsync(65_000);
+    const samples = updates.filter(u => u.sample);
+    expect(samples.length).toBeGreaterThanOrEqual(2);
+    expect(samples[0].status).toBe('live');
+    expect(samples[0].sample.acW).toBe(0);
+    expect(Date.parse(samples[1].sample.at) - Date.parse(samples[0].sample.at)).toBe(3000);
+  } finally { controller.abort(); await running; }
+});
