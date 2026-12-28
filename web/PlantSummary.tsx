@@ -2,6 +2,7 @@ import React from 'react';
 import { Activity, Sun } from 'lucide-react';
 import type { Sample } from '../server/types';
 import { energyFreshMs, observed, within } from './format';
+import { PowerFlow } from './PowerFlow';
 import './plant.css';
 
 interface ProductionSummaryProps {
@@ -21,16 +22,18 @@ export function ProductionSummary({ sample, live }: ProductionSummaryProps) {
 
   return <section className="plant-summary" aria-label="Production summary">
     <article className="plant-output">
-      <div className="plant-output-copy">
-        <h2><Activity size={18} aria-hidden="true" />{!sample || live ? 'Current output' : 'Last known output'}</h2>
-        <p className="plant-number">{sample ? (sample.acW / 1000).toFixed(2) : '—'} <span>kW</span></p>
-        <div className="plant-capacity">
-          <p>{utilization === null ? '10 kW rated capacity' : Math.round(utilization) + '% of 10 kW capacity'}</p>
-          <div className="plant-bar" aria-hidden="true"><i style={{ width: Math.min(100,utilization ?? 0) + '%' }} /></div>
+      <div className="plant-output-inner">
+        <div className="plant-output-copy">
+          <h2><Activity size={18} aria-hidden="true" />{!sample || live ? 'Current output' : 'Last known output'}</h2>
+          <p className="plant-number">{sample ? (sample.acW / 1000).toFixed(2) : '—'} <span>kW</span></p>
+          <div className="plant-capacity">
+            <p>{utilization === null ? '10 kW rated capacity' : Math.round(utilization) + '% of 10 kW capacity'}</p>
+            <div className="plant-bar" aria-hidden="true"><i style={{ width: Math.min(100,utilization ?? 0) + '%' }} /></div>
+          </div>
+          <p className="plant-mobile-time">{sample ? 'Last reading ' + observed(sample.at, now, true) : 'Awaiting first reading'}</p>
         </div>
-        <p className="plant-mobile-time">{sample ? 'Last reading ' + observed(sample.at, now, true) : 'Awaiting first reading'}</p>
+        <PowerFlow sample={sample} live={live}/>
       </div>
-      <div className="plant-illustration" aria-hidden="true"><img src="/solar-array.png" alt="" /></div>
     </article>
     <article className="plant-yield">
       <div className="plant-yield-title"><span className="plant-sun"><Sun size={20} aria-hidden="true" /></span><h2>Energy today</h2></div>
