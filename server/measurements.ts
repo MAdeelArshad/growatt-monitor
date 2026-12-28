@@ -1,4 +1,4 @@
-import type { DeviceGroup, MeasurementId, Observation, Values } from './types';
+import type { DeviceGroup, MeasurementId, Observation, Power, Values } from './types';
 
 // Growatt RTU protocol v1.24, FC04 pp. 47–55. This MOD has two PV inputs.
 // Divisors express register counts per displayed unit. Keep ambiguous encodings raw.
@@ -61,15 +61,23 @@ export const blocks = {
 } as const satisfies Record<MeasurementId, Block>;
 
 
+// Both the Node and React Native transports supply big-endian register buffers.
+interface RegisterWords extends Uint8Array {
+  readUInt16BE(offset: number): number;
+  readInt16BE(offset: number): number;
+  readUInt32BE(offset: number): number;
+  readInt32BE(offset: number): number;
+}
+
 const readers = {
-  dci: (buffer: Buffer, offset: number) => buffer.readUInt16BE(offset),
-  u16: (buffer: Buffer, offset: number) => buffer.readUInt16BE(offset),
-  s16: (buffer: Buffer, offset: number) => buffer.readInt16BE(offset),
-  u32: (buffer: Buffer, offset: number) => buffer.readUInt32BE(offset),
-  s32: (buffer: Buffer, offset: number) => buffer.readInt32BE(offset),
+  dci: (buffer: RegisterWords, offset: number) => buffer.readUInt16BE(offset),
+  u16: (buffer: RegisterWords, offset: number) => buffer.readUInt16BE(offset),
+  s16: (buffer: RegisterWords, offset: number) => buffer.readInt16BE(offset),
+  u32: (buffer: RegisterWords, offset: number) => buffer.readUInt32BE(offset),
+  s32: (buffer: RegisterWords, offset: number) => buffer.readInt32BE(offset),
 };
 
-export function decode(id: MeasurementId, bytes: Buffer): Values {
+export function decode(id: MeasurementId, bytes: RegisterWords): Values {
   const block: Block = blocks[id];
   return Object.fromEntries(block.fields.map(([key, register, format, divisor]) => {
     const raw = readers[format](bytes, (register - block.start) * 2);
@@ -100,4 +108,76 @@ export function measurementGroup({groupId, values, at}: Observation): DeviceGrou
     rows.push(unit ? {label, value, unit} : {label, value});
   }
   return {id: groupId, title, at, rows};
+}
+
+export type EquipmentId = 'equipment' | 'equipment-type' | 'equipment-address';
+export type DetailId = 'grid' | 'inverter' | 'protection' | 'diagnostics' | EquipmentId;
+export const detailIntervals: Record<DetailId, number> = {
+  grid: 15_000, inverter: 30_000, protection: 30_000, diagnostics: 30_000,
+  equipment: 3_600_000, 'equipment-type': 3_600_000, 'equipment-address': 3_600_000,
+};
+
+export const equipmentBlocks = {
+  equipment: {start: 6, count: 9},
+  'equipment-type': {start: 34, count: 8},
+  'equipment-address': {start: 28, count: 3},
+} as const;
+
+function registerText(bytes: Uint8Array): string | null {
+  const index = bytes.findIndex(byte => byte < 32 || byte > 126);
+  const prefix = index === -1 ? bytes : bytes.subarray(0, index);
+  const text = String.fromCharCode(...prefix).trim();
+  const suffix = bytes.subarray(prefix.length);
+  if (!suffix.some(byte => byte !== 0)) return text || null;
+  const hex = Array.from(suffix, byte => byte.toString(16).padStart(2, '0')).join('');
+  return [text, '0x' + hex].filter(Boolean).join(' · ');
+}
+
+export function connectionGroup(host: string, port = 502, loggerSerial?: string): DeviceGroup {
+  const rows: DeviceGroup['rows'] = [
+    {label: 'Inverter model', value: 'MOD 10KTL3-X'},
+    {label: 'Logger model', value: 'ShineWiFi-X'},
+    {label: 'Logger host', value: host},
+    {label: 'Modbus TCP port', value: port},
+  ];
+  if (loggerSerial) rows.push({label: 'Configured logger serial', value: loggerSerial});
+  return {id: 'connection', title: 'Local connection configuration', at: null, rows};
+}
+
+export function identityGroup(serial: string): DeviceGroup {
+  return {id: 'identity', title: 'Verified inverter identity', at: new Date().toISOString(),
+    rows: [{label: 'Inverter serial', value: serial}]};
+}
+
+export function decodePower(words: RegisterWords): {power: Power; solar: Values} {
+  const power = {
+    state: words.readUInt16BE(0),
+    pvW: words.readUInt32BE(2) / 10,
+    acW: words.readUInt32BE(35 * 2) / 10,
+    gridHz: words.readUInt16BE(37 * 2) / 100,
+    phaseV: words.readUInt16BE(38 * 2) / 10,
+  };
+  return {power, solar: decode('solar', words)};
+}
+
+export function equipmentGroup(id: EquipmentId, words: RegisterWords): DeviceGroup {
+  let title: string;
+  let rows: DeviceGroup['rows'];
+  if (id === 'equipment') {
+    title = 'Inverter ratings and firmware';
+    rows = [
+      {label: 'Rated apparent power', value: words.readUInt32BE(0) / 10, unit: 'VA'},
+      {label: 'Normal operating PV voltage (reg. 8)', value: words.readUInt16BE(4) / 10, unit: 'V'},
+      {label: 'Firmware version', value: registerText(words.subarray(6, 12))},
+      {label: 'Control firmware version', value: registerText(words.subarray(12, 18))},
+    ];
+  } else if (id === 'equipment-type') {
+    title = 'Manufacturer information';
+    rows = [{label: 'Equipment description', value: registerText(words)}];
+  } else {
+    title = 'Inverter addressing';
+    rows = [{label: 'Model identifier (raw)', value: words.readUInt32BE(0)},
+      {label: 'Reported Modbus address', value: words.readUInt16BE(4)}];
+  }
+  return {id, title, at: new Date().toISOString(), rows};
 }

@@ -1,0 +1,428 @@
+import React, { useEffect, useLayoutEffect, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  AppState,
+  Pressable,
+  StatusBar,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { NavigationContainer, DefaultTheme } from '@react-navigation/native';
+import {
+  createNativeStackNavigator,
+  type NativeStackScreenProps,
+} from '@react-navigation/native-stack';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { useMonitor } from './src/model/useMonitor';
+import { useGrowattCloud } from './src/cloud/useGrowattCloud';
+import {
+  Account,
+  CloudContext,
+  CloudDetails,
+  CloudEvents,
+  CloudOverview,
+  useCloud,
+} from './src/screens/Cloud';
+import {
+  Devices,
+  EquipmentDetails,
+  type Equipment,
+} from './src/screens/Device';
+import { Events } from './src/screens/Events';
+import { Overview } from './src/screens/Overview';
+import { Pairing } from './src/screens/Pairing';
+import {
+  Action,
+  Brand,
+  ClockContext,
+  Icon,
+  MonitorContext,
+  Note,
+  palette,
+  s,
+  useConnection,
+  useData,
+} from './src/screens/ui';
+
+type Routes = {
+  Monitor: undefined;
+  Pair: undefined;
+  Equipment: { id: Equipment };
+};
+type Screen<K extends keyof Routes> = NativeStackScreenProps<Routes, K>;
+const Stack = createNativeStackNavigator<Routes>();
+const theme = {
+  ...DefaultTheme,
+  colors: {
+    ...DefaultTheme.colors,
+    background: palette.page,
+    card: palette.paper,
+    text: palette.ink,
+    primary: palette.blue,
+  },
+};
+const tabs = [
+  { key: 'overview', title: 'Overview', icon: 'overview' },
+  { key: 'device', title: 'Device', icon: 'device' },
+  { key: 'events', title: 'Events', icon: 'events' },
+] as const;
+type Tab = (typeof tabs)[number]['key'];
+const sources = [
+  { key: 'auto', title: 'Auto' },
+  { key: 'cloud', title: 'Growatt Cloud' },
+  { key: 'local', title: 'Saved on phone' },
+] as const;
+type SourceChoice = (typeof sources)[number]['key'];
+
+function newerMeasurement(localAt: string | undefined, cloudAt: string | null) {
+  const zone = /(?:Z|[+-]\d{2}:\d{2})$/i;
+  return (
+    !!localAt &&
+    !!cloudAt &&
+    zone.test(localAt) &&
+    zone.test(cloudAt) &&
+    Date.parse(localAt) > Date.parse(cloudAt)
+  );
+}
+
+function Connections({ pair }: { pair: () => void }) {
+  const { target, disconnect } = useData();
+  const { account, signOut } = useCloud();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const matches = !!account && target?.serial === account.serial;
+  async function forget(logout: boolean) {
+    setBusy(true);
+    setError('');
+    try {
+      try {
+        if (target) await disconnect();
+      } finally {
+        if (logout) await signOut();
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not update the connection. Try again.',
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+  function confirm(logout: boolean) {
+    Alert.alert(
+      logout ? 'Disconnect Growatt account?' : 'Disconnect local logger?',
+      logout
+        ? 'This removes the saved Growatt account from this phone. Local history is retained.'
+        : 'You can reconnect to this inverter on Wi-Fi to see its saved history.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Disconnect',
+          style: 'destructive',
+          onPress: () => {
+            forget(logout);
+          },
+        },
+      ],
+    );
+  }
+  return (
+    <View style={s.card}>
+      <Text accessibilityRole="header" style={s.h2}>
+        Connections
+      </Text>
+      <Text style={s.small}>Account inverter</Text>
+      <Text selectable style={s.h3}>
+        {account?.serial}
+      </Text>
+      {matches && <Text style={s.body}>Local logger {target?.host}</Text>}
+      <Action title="Find on Wi-Fi" secondary onPress={pair} disabled={busy} />
+      {matches && (
+        <Action
+          title="Disconnect local logger"
+          secondary
+          onPress={() => confirm(false)}
+          disabled={busy}
+        />
+      )}
+      <Action
+        title="Disconnect Growatt account"
+        secondary
+        onPress={() => confirm(true)}
+        disabled={busy}
+      />
+      {!!error && <Note error>{error}</Note>}
+    </View>
+  );
+}
+function Home({ navigation }: Screen<'Monitor'>) {
+  const local = useData();
+  const remote = useCloud();
+  const { live } = useConnection();
+  const [tab, setTab] = useState<Tab>('overview');
+  const [choice, setChoice] = useState<SourceChoice>('auto');
+  const matches =
+    !!remote.account && local.target?.serial === remote.account.serial;
+  const autoLocal = matches && live && remote.source === 'local';
+  const hasSaved = matches && (!!local.sample || local.groups.length > 0);
+  const savedIsBest = remote.cloud
+    ? !!remote.cloudError && newerMeasurement(local.sample?.at, remote.cloud.at)
+    : !!local.sample ||
+      local.groups.some(group => group.at && group.rows.length);
+  const showLocal =
+    autoLocal ||
+    (hasSaved && (choice === 'local' || (choice === 'auto' && savedIsBest)));
+  const localNotice = remote.cloudError
+    ? 'Growatt Cloud could not refresh. ' + remote.cloudError
+    : !remote.cloud
+    ? 'Checking Growatt Cloud for a report…'
+    : null;
+  const cloudLabel = remote.cloudError
+    ? remote.cloud
+      ? 'Saved cloud report'
+      : 'Cloud unavailable'
+    : remote.cloud
+    ? 'Growatt Cloud'
+    : 'Connecting to Growatt';
+  const sourceLabel = showLocal
+    ? autoLocal
+      ? 'Local · Live'
+      : 'Saved on phone'
+    : cloudLabel;
+  const pair = () => navigation.navigate('Pair');
+  const controls = <Connections pair={pair} />;
+  return (
+    <View style={s.page}>
+      <View style={app.header}>
+        <Brand />
+        <View style={app.status}>
+          <View style={[app.dot, autoLocal && app.green]} />
+          <Text style={app.statusText}>{sourceLabel}</Text>
+        </View>
+      </View>
+      {hasSaved && !autoLocal && (
+        <View style={app.sources}>
+          {sources.map(item => (
+            <Pressable
+              key={item.title}
+              accessibilityRole="button"
+              accessibilityLabel={item.title + ' source'}
+              accessibilityState={{ selected: item.key === choice }}
+              onPress={() => setChoice(item.key)}
+              style={[app.source, item.key === choice && app.sourceOn]}
+            >
+              <Text style={[s.small, item.key === choice && s.link]}>
+                {item.title}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      )}
+      {showLocal && !autoLocal && localNotice && (
+        <Note error={!!remote.cloudError}>{localNotice}</Note>
+      )}
+      {tab === 'overview' ? (
+        showLocal ? (
+          <Overview
+            open={id => navigation.navigate('Equipment', { id })}
+            toEvents={() => setTab('events')}
+          />
+        ) : (
+          <CloudOverview
+            pair={pair}
+            details={() => setTab('device')}
+            hasLocal={matches}
+          />
+        )
+      ) : tab === 'device' ? (
+        showLocal ? (
+          <Devices connectionControls={controls} />
+        ) : (
+          <CloudDetails controls={controls} />
+        )
+      ) : showLocal ? (
+        <Events />
+      ) : (
+        <CloudEvents />
+      )}
+      <View accessibilityRole="tablist" style={app.nav}>
+        {tabs.map(item => (
+          <Pressable
+            key={item.key}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: tab === item.key }}
+            style={app.tab}
+            onPress={() => setTab(item.key)}
+          >
+            <View style={[app.tabIcon, tab === item.key && app.activeIcon]}>
+              <Icon
+                name={item.icon}
+                size={19}
+                color={tab === item.key ? palette.blue : palette.muted}
+              />
+            </View>
+            <Text style={[app.tabText, tab === item.key && app.activeText]}>
+              {item.title}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+    </View>
+  );
+}
+function Pair({ navigation }: Screen<'Pair'>) {
+  const { account } = useCloud();
+  return account ? (
+    <Pairing
+      serial={account.serial}
+      onClose={() => navigation.goBack()}
+      onDone={() => navigation.goBack()}
+    />
+  ) : null;
+}
+function Details({ route, navigation }: Screen<'Equipment'>) {
+  const local = useData();
+  const { account } = useCloud();
+  return (
+    <View style={s.page}>
+      <View style={app.backBar}>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => navigation.goBack()}
+          style={s.linkTouch}
+        >
+          <Text style={s.link}>‹ Back to overview</Text>
+        </Pressable>
+      </View>
+      {account && local.target?.serial === account.serial ? (
+        <EquipmentDetails equipment={route.params.id} />
+      ) : (
+        <Note>Reconnect to the selected inverter to view local readings.</Note>
+      )}
+    </View>
+  );
+}
+function Content() {
+  const local = useMonitor();
+  const cloud = useGrowattCloud(local.target, local.sample, local.status);
+  const { setAccountSerial } = local;
+  const selectedSerial = cloud.ready ? cloud.account?.serial ?? null : null;
+  useLayoutEffect(() => {
+    setAccountSerial(selectedSerial);
+    return () => setAccountSerial(null);
+  }, [selectedSerial, setAccountSerial]);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    function tick(active: boolean) {
+      clearInterval(timer);
+      if (active) {
+        setNow(Date.now());
+        timer = setInterval(() => setNow(Date.now()), 3000);
+      }
+    }
+    tick(AppState.currentState === 'active');
+    const sub = AppState.addEventListener('change', state =>
+      tick(state === 'active'),
+    );
+    return () => {
+      clearInterval(timer);
+      sub.remove();
+    };
+  }, []);
+  return (
+    <ClockContext.Provider value={now}>
+      <MonitorContext.Provider value={local}>
+        <CloudContext.Provider value={cloud}>
+          {!local.ready || !cloud.ready ? (
+            <View style={app.loading}>
+              <Brand />
+              <ActivityIndicator color={palette.blue} />
+              <Text style={s.body}>Opening your monitor…</Text>
+            </View>
+          ) : !cloud.account ? (
+            <Account />
+          ) : (
+            <NavigationContainer
+              key={cloud.account.region + '-' + cloud.account.serial}
+              theme={theme}
+            >
+              <Stack.Navigator screenOptions={{ headerShown: false }}>
+                <Stack.Screen name="Monitor" component={Home} />
+                <Stack.Screen name="Pair" component={Pair} />
+                <Stack.Screen name="Equipment" component={Details} />
+              </Stack.Navigator>
+            </NavigationContainer>
+          )}
+        </CloudContext.Provider>
+      </MonitorContext.Provider>
+    </ClockContext.Provider>
+  );
+}
+export default function App() {
+  return (
+    <SafeAreaProvider>
+      <SafeAreaView style={app.safe}>
+        <StatusBar barStyle="dark-content" />
+        <Content />
+      </SafeAreaView>
+    </SafeAreaProvider>
+  );
+}
+const app = StyleSheet.create({
+  safe: { flex: 1, backgroundColor: palette.paper },
+  header: {
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 9,
+    flexWrap: 'wrap',
+    backgroundColor: palette.paper,
+  },
+  status: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  dot: { width: 7, height: 7, borderRadius: 4, backgroundColor: palette.blue },
+  green: { backgroundColor: palette.green },
+  statusText: { fontSize: 13, fontWeight: '600', color: palette.ink },
+  nav: {
+    backgroundColor: palette.paper,
+    flexDirection: 'row',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderColor: palette.line,
+  },
+  tab: {
+    flex: 1,
+    minHeight: 56,
+    paddingVertical: 5,
+    gap: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tabIcon: { paddingHorizontal: 16, paddingVertical: 4, borderRadius: 11 },
+  activeIcon: { backgroundColor: palette.wash },
+  tabText: { fontSize: 12, color: palette.muted },
+  activeText: { color: palette.blue, fontWeight: '700' },
+  loading: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 20 },
+  backBar: { paddingHorizontal: 18, backgroundColor: palette.paper },
+  sources: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: 7,
+    paddingHorizontal: 14,
+    backgroundColor: palette.paper,
+  },
+  source: {
+    minHeight: 44,
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+    borderBottomWidth: 2,
+    borderColor: 'transparent',
+  },
+  sourceOn: { borderColor: palette.blue },
+});

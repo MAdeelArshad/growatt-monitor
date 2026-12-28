@@ -1,7 +1,10 @@
 import { createConnection, Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from './store';
-import { blocks, decode } from './measurements';
+import {
+  blocks, connectionGroup, decode, decodePower, detailIntervals, equipmentBlocks, equipmentGroup, identityGroup,
+  type DetailId, type EquipmentId,
+} from './measurements';
 import type { Connection, DeviceGroup, MeasurementId, Observation, Power, Values } from './types';
 
 export interface DeviceOptions {
@@ -12,22 +15,6 @@ export interface DeviceOptions {
   connectTimeoutMs?: number;
   readTimeoutMs?: number;
   spacingMs?: number;
-}
-
-type EquipmentId = 'equipment' | 'equipment-type' | 'equipment-address';
-type DetailId = 'grid' | 'inverter' | 'protection' | 'diagnostics' | EquipmentId;
-const detailIntervals: Record<DetailId, number> = {
-  grid: 15_000, inverter: 30_000, protection: 30_000, diagnostics: 30_000,
-  equipment: 3_600_000, 'equipment-type': 3_600_000, 'equipment-address': 3_600_000,
-};
-
-function registerText(bytes: Buffer): string | null {
-  const index = bytes.findIndex(byte => byte < 32 || byte > 126);
-  if (index === -1) return bytes.toString('ascii').trim() || null;
-  const text = bytes.subarray(0, index).toString('ascii').trim();
-  const suffix = bytes.subarray(index);
-  if (!suffix.some(byte => byte !== 0)) return text || null;
-  return [text, '0x' + suffix.toString('hex')].filter(Boolean).join(' · ');
 }
 
 class IdentityMismatch extends Error {}
@@ -71,14 +58,7 @@ export class Device {
   }
 
   connectionGroup(): DeviceGroup {
-    const rows: DeviceGroup['rows'] = [
-      {label: 'Inverter model', value: 'MOD 10KTL3-X'},
-      {label: 'Logger model', value: 'ShineWiFi-X'},
-      {label: 'Logger host', value: this.config.host},
-      {label: 'Modbus TCP port', value: this.config.port ?? 502},
-    ];
-    if (this.config.loggerSerial) rows.push({label: 'Configured logger serial', value: this.config.loggerSerial});
-    return {id: 'connection', title: 'Local connection configuration', at: null, rows};
+    return connectionGroup(this.config.host, this.config.port, this.config.loggerSerial);
   }
 
   async identify(): Promise<DeviceGroup | null> {
@@ -90,8 +70,7 @@ export class Device {
       throw new IdentityMismatch('Inverter identity does not match the configured serial.');
     }
     this.verified = true;
-    return {id: 'identity', title: 'Verified inverter identity', at: new Date().toISOString(),
-      rows: [{label: 'Inverter serial', value: identity.toString('ascii')}]};
+    return identityGroup(identity.toString('ascii'));
   }
 
   private async read(fn: 3 | 4, start: number, count: number, deadline = Infinity): Promise<Buffer> {
@@ -149,14 +128,7 @@ export class Device {
 
   async power(): Promise<{power: Power; solar: Values}> {
     const words = await this.read(4, blocks.solar.start, blocks.solar.count);
-    const power = {
-      state: words.readUInt16BE(0),
-      pvW: words.readUInt32BE(2) / 10,
-      acW: words.readUInt32BE(35 * 2) / 10,
-      gridHz: words.readUInt16BE(37 * 2) / 100,
-      phaseV: words.readUInt16BE(38 * 2) / 10,
-    };
-    return {power, solar: decode('solar', words)};
+    return decodePower(words);
   }
 
   async measure(groupId: Exclude<MeasurementId, 'solar'>, deadline = Infinity): Promise<Observation> {
@@ -167,28 +139,8 @@ export class Device {
 
   async equipment(id: EquipmentId, deadline: number): Promise<DeviceGroup> {
     if (!this.verified) throw new Error('Inverter identity is unverified.');
-    let title: string;
-    let rows: DeviceGroup['rows'];
-    if (id === 'equipment') {
-      const words = await this.read(3, 6, 9, deadline);
-      title = 'Inverter ratings and firmware';
-      rows = [
-        {label: 'Rated apparent power', value: words.readUInt32BE(0) / 10, unit: 'VA'},
-        {label: 'Normal operating PV voltage (reg. 8)', value: words.readUInt16BE(4) / 10, unit: 'V'},
-        {label: 'Firmware version', value: registerText(words.subarray(6, 12))},
-        {label: 'Control firmware version', value: registerText(words.subarray(12, 18))},
-      ];
-    } else if (id === 'equipment-type') {
-      const words = await this.read(3, 34, 8, deadline);
-      title = 'Manufacturer information';
-      rows = [{label: 'Equipment description', value: registerText(words)}];
-    } else {
-      const words = await this.read(3, 28, 3, deadline);
-      title = 'Inverter addressing';
-      rows = [{label: 'Model identifier (raw)', value: words.readUInt32BE(0)},
-        {label: 'Reported Modbus address', value: words.readUInt16BE(4)}];
-    }
-    return {id, title, at: new Date().toISOString(), rows};
+    const {start, count} = equipmentBlocks[id];
+    return equipmentGroup(id, await this.read(3, start, count, deadline));
   }
 
   close(): void {

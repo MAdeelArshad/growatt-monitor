@@ -2,6 +2,8 @@
 
 A private local web dashboard for a Growatt MOD 10KTL3-X and ShineWiFi-X. A NestJS collector reads the verified inverter over Modbus TCP, stores measurements and observed fault transitions in SQLite, and uploads pending records to a private Supabase project. The React dashboard uses the local API.
 
+The [standalone Android and iPhone app](mobile/README.md) can read the logger directly on home Wi-Fi and use your Growatt account when away.
+
 ## Run on the Mac
 
 Use Node 22.16 or newer. Keep the Mac awake and connected to the logger's home network. For a fresh checkout, run the setup commands below.

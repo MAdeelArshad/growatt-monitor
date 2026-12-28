@@ -1,0 +1,246 @@
+import { isPanelCounts, type PanelCounts } from '../../../server/panel-counts';
+import type { HistoryRange } from '../../../server/types';
+import type * as logger from '../logger';
+import { emptyReadings, type DeviceSnapshot, type MonitorStore, type Target } from './store';
+
+export interface MonitorState extends DeviceSnapshot {
+  ready: boolean;
+  target: Target | null;
+  status: string;
+  expanded: Record<string, boolean>;
+  progress: {checked: number; total: number} | null;
+}
+
+type Network = Pick<typeof logger, 'discover' | 'verify' | 'monitor'>;
+type Operation = 'scan' | 'connect' | 'monitor' | 'disconnect';
+
+function checkSignal(signal: AbortSignal) {
+  if (signal.aborted) {
+    const error = new Error('Operation cancelled.');
+    error.name = 'AbortError';
+    throw error;
+  }
+}
+
+export class MonitorController {
+  private state: MonitorState = {
+    ...emptyReadings(), ready: false, status: 'unconfigured', target: null,
+    progress: null, expanded: {solar: true},
+  };
+  private readonly listeners = new Set<() => void>();
+  private visible = this.state;
+  private accountSerial: string | null = null;
+  private foreground = false;
+  private store?: MonitorStore;
+  private loading?: Promise<void>;
+  private current?: {kind: Operation; controller: AbortController};
+  private finished: Promise<void> = Promise.resolve();
+  private freshnessTimer?: ReturnType<typeof setTimeout>;
+
+  constructor(private readonly openStore: () => MonitorStore, private readonly network: Network) {}
+
+  subscribe = (callback: () => void) => {
+    this.listeners.add(callback);
+    return () => { this.listeners.delete(callback); };
+  };
+
+  snapshot = () => this.visible;
+
+  private update(changes: Partial<MonitorState>) {
+    this.state = {...this.state, ...changes};
+    const {target} = this.state;
+    this.visible = target && target.serial !== this.accountSerial
+      ? {...this.state, ...emptyReadings(), target: null}
+      : this.state;
+    for (const listener of this.listeners) listener();
+  }
+
+  private abort() {
+    clearTimeout(this.freshnessTimer);
+    this.current?.controller.abort();
+    this.current = undefined;
+  }
+
+  // Every new network owner waits for the previous owner's socket and in-flight
+  // SQLite write to finish. Each callback also closes over its verified serial.
+  private run<T>(kind: Operation, task: (signal: AbortSignal) => Promise<T>, resume = false) {
+    this.abort();
+    const controller = new AbortController();
+    this.current = {kind, controller};
+    const work = this.finished.then(async () => {
+      if (kind !== 'disconnect') checkSignal(controller.signal);
+      return task(controller.signal);
+    });
+    this.finished = work.then(() => {}, () => {});
+    return work.finally(() => {
+      if (this.current?.controller !== controller) return;
+      this.current = undefined;
+      if (kind === 'scan') this.update({progress: null});
+      if (resume) this.startMonitor();
+    });
+  }
+
+  private async persistence<T>(task: (store: MonitorStore) => Promise<T>): Promise<T> {
+    if (!this.store) throw new Error('Phone storage is unavailable.');
+    try {
+      return await task(this.store);
+    } catch (error) {
+      this.abort();
+      this.update({status: 'storage_error', progress: null});
+      throw error;
+    }
+  }
+
+  private idleStatus(target: Target | null) {
+    if (!target || target.serial !== this.accountSerial) return 'unconfigured';
+    return this.foreground ? 'connecting' : 'paused';
+  }
+
+  setAccountSerial = (serial: string | null) => {
+    if (this.accountSerial === serial) return;
+    this.accountSerial = serial;
+    this.abort();
+    const status = this.state.status === 'storage_error' ? 'storage_error' : this.idleStatus(this.state.target);
+    this.update({progress: null, status});
+    this.startMonitor();
+  };
+
+  setForeground(active: boolean) {
+    const changed = this.foreground !== active;
+    this.foreground = active;
+    if (!active) {
+      this.abort();
+      const status = this.state.status === 'storage_error' ? 'storage_error' : this.idleStatus(this.state.target);
+      this.update({status, progress: null});
+    }
+    if (!this.store && !this.loading) {
+      this.loading = this.load().finally(() => { this.loading = undefined; });
+    } else if (active && changed && this.store) {
+      this.startMonitor();
+    }
+  }
+
+  private async load() {
+    try {
+      const store = this.openStore();
+      const saved = await store.initialize();
+      this.store = store;
+      const status = this.idleStatus(saved.target);
+      this.update({...saved, ready: true, status});
+      this.startMonitor();
+    } catch {
+      this.update({ready: true, status: 'storage_error'});
+    }
+  }
+
+  private freshness(at: string) {
+    clearTimeout(this.freshnessTimer);
+    this.freshnessTimer = setTimeout(() => {
+      if (this.state.status === 'live' && this.state.sample?.at === at) this.update({status: 'stale'});
+    }, Math.max(0, Date.parse(at) + 10_000 - Date.now()));
+  }
+
+  private startMonitor() {
+    if (!this.foreground || !this.store || !this.accountSerial) return;
+    this.run('monitor', async signal => {
+      // A verified target change may already be committing when the app returns
+      // to the foreground. Resolve the selected serial after that write finishes.
+      const {target} = this.state;
+      if (!target || target.serial !== this.accountSerial) return;
+      this.update({status: this.state.sample ? 'stale' : 'connecting', progress: null});
+      await this.network.monitor(target, signal, async next => {
+        if (signal.aborted) return;
+        if (next.sample || next.groups?.length || next.codes) {
+          const readings = await this.persistence(db => db.record(target.serial, next, this.state));
+          // A write may commit just as the app is suspended. Retain the saved
+          // readings for this serial, without marking the suspended session live.
+          this.update(readings);
+        }
+        if (signal.aborted) return;
+        if (next.status) {
+          const reconnecting = next.status === 'connecting' && this.state.sample;
+          this.update({status: reconnecting ? 'stale' : next.status});
+        }
+        if (this.state.status === 'live' && this.state.sample) this.freshness(this.state.sample.at);
+      });
+    }).catch(() => {
+      if (this.foreground && this.visible.target && this.state.status !== 'storage_error' && !this.current) {
+        this.update({status: 'stale'});
+      }
+    });
+  }
+
+  private canConnect(serial: string) {
+    if (!serial || serial !== this.accountSerial) throw new Error('Choose the inverter from your Growatt account first.');
+    if (!this.foreground) throw new Error('Open the app to connect to the local logger.');
+    if (!this.store) throw new Error('Phone storage is unavailable.');
+  }
+
+  scan = async (serial: string): Promise<Target[]> => {
+    this.canConnect(serial);
+    const status = this.visible.target ? 'stale' : 'unconfigured';
+    this.update({progress: {checked: 0, total: 0}, status});
+    return this.run('scan', async signal => {
+      const found = await this.network.discover(serial, signal, (checked, total) => {
+        if (!signal.aborted) this.update({progress: {checked, total}});
+      });
+      checkSignal(signal);
+      return found;
+    }, true);
+  };
+
+  cancelScan = () => {
+    if (this.current?.kind !== 'scan') return;
+    this.abort();
+    this.update({progress: null});
+    this.startMonitor();
+  };
+
+  connect = async (target: Target) => {
+    this.canConnect(target.serial);
+    this.update({status: 'connecting', progress: null});
+    await this.run('connect', async signal => {
+      try {
+        await this.network.verify(target.host, target.serial, signal);
+      } catch (error) {
+        if (!signal.aborted) {
+          this.update({status: error instanceof Error && error.name === 'IdentityMismatch' ? 'identity_mismatch' : 'stale'});
+        }
+        throw error;
+      }
+      checkSignal(signal);
+      const saved = await this.persistence(db => db.select(target));
+      this.update({...saved, target, status: this.idleStatus(target)});
+      if (target.serial !== this.accountSerial) checkSignal(signal);
+    }, true);
+  };
+
+  disconnect = async () => {
+    this.update({progress: null, status: 'unconfigured'});
+    await this.run('disconnect', async () => {
+      const blank = await this.persistence(db => db.select(null));
+      this.update({...blank, target: null, status: 'unconfigured'});
+    });
+  };
+
+  saveCounts = async (counts: PanelCounts) => {
+    if (!isPanelCounts(counts)) throw new Error('Enter a positive whole number for each configured string.');
+    const serial = this.visible.target?.serial;
+    if (!serial) throw new Error('Select a verified inverter first.');
+    await this.persistence(db => db.saveCounts(serial, counts));
+    if (this.visible.target?.serial === serial) this.update({counts});
+  };
+
+  toggleSection = (id: string) => {
+    this.persistence(db => db.toggleSection(id)).then(expanded => this.update({expanded})).catch(() => {
+      // persistence() exposes write failures through the monitor status.
+    });
+  };
+
+  history = async (range: HistoryRange) => {
+    const serial = this.visible.target?.serial;
+    if (!serial) return [];
+    const points = await this.persistence(db => db.history(serial, range));
+    return serial === this.visible.target?.serial ? points : [];
+  };
+}
