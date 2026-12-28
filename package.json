@@ -1,0 +1,32 @@
+{
+  "name": "growatt-monitor",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "scripts": {
+    "build:server": "tsc -p tsconfig.server.json",
+    "build:web": "tsc -p web/tsconfig.json && vite build web",
+    "build": "npm run build:server && npm run build:web",
+    "start": "node --env-file-if-exists=.env dist/server/main.js",
+    "test": "npm run build:server && node --experimental-strip-types --test tests/*.test.cjs"
+  },
+  "dependencies": {
+    "@nestjs/common": "11.1.28",
+    "@nestjs/core": "11.1.28",
+    "@nestjs/platform-express": "11.1.28",
+    "lucide-react": "1.21.0",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.11",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.3",
+    "typescript": "5.9.3",
+    "vite": "7.3.7"
+  }
+}
