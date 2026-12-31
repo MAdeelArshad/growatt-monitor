@@ -13,9 +13,9 @@
     "test": "npm run build:server && node --experimental-strip-types --test tests/*.test.cjs"
   },
   "dependencies": {
-    "@nestjs/common": "11.1.28",
-    "@nestjs/core": "11.1.28",
-    "@nestjs/platform-express": "11.1.28",
+    "@nestjs/common": "11.2.15",
+    "@nestjs/core": "11.2.15",
+    "@nestjs/platform-express": "11.2.15",
     "lucide-react": "1.21.0",
     "react": "19.2.4",
     "react-dom": "19.2.4",
@@ -27,6 +27,6 @@
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.3",
     "typescript": "5.9.3",
-    "vite": "7.3.7"
+    "vite": "7.3.8"
   }
 }

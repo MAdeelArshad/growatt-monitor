@@ -77,6 +77,14 @@ def keySettings = new Properties()
 def keyFile = new File(signingDir, "release.properties")
 if (keyFile.isFile()) keyFile.withInputStream { keySettings.load(it) }
 
+tasks.matching { it.name in ["packageRelease", "packageReleaseBundle"] }.configureEach {
+    doFirst {
+        if (!new File(signingDir, "release.p12").isFile() || !keySettings.getProperty("password")) {
+            throw new GradleException("Release signing is missing. Restore the personal signing files or run scripts/prepare-signing.sh for a new installation.")
+        }
+    }
+}
+
 android {
     ndkVersion rootProject.ext.ndkVersion
     buildToolsVersion rootProject.ext.buildToolsVersion
@@ -87,8 +95,8 @@ android {
         applicationId "com.madeelarshad.growattmonitor"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 5
-        versionName "1.0.4"
+        versionCode 16
+        versionName "1.0.13"
     }
     signingConfigs {
         if (keyFile.isFile()) {

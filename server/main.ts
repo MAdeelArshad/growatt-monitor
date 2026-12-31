@@ -78,6 +78,9 @@ export async function createMonitorApp(
       res.writeHead(403).end();
       return;
     }
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     next();
   });
   app.useStaticAssets(webDirectory);

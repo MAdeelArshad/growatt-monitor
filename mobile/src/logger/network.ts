@@ -1,6 +1,7 @@
+import {displayName} from '../../app.json';
 import {androidWifi} from './androidWifi';
 import NetInfo from '@react-native-community/netinfo';
-import {PermissionsAndroid, Platform} from 'react-native';
+import {AppState, PermissionsAndroid, Platform} from 'react-native';
 
 // React Native provides the monotonic Performance clock on both platforms.
 const clock = globalThis as typeof globalThis & {performance: {now(): number}};
@@ -19,6 +20,11 @@ export function checkActive(signal: AbortSignal) {
   if (signal.aborted) {
     throw aborted();
   }
+}
+
+export function checkLocalIo(signal: AbortSignal) {
+  checkActive(signal);
+  if (AppState.currentState === 'background') throw aborted();
 }
 
 export async function pause(ms: number, signal: AbortSignal) {
@@ -43,7 +49,7 @@ export async function pause(ms: number, signal: AbortSignal) {
 export function permissionError() {
   const setting = Platform.OS === 'ios' ? 'Local Network' : 'Nearby devices';
   const error = new Error(
-    'Allow ' + setting + ' access for Growatt Monitor in Settings, then try again.',
+    'Allow ' + setting + ' access for ' + displayName + ' in Settings, then try again.',
   );
   error.name = 'LocalNetworkPermission';
   return error;
@@ -105,6 +111,18 @@ export interface WifiNetwork {
   last: number;
 }
 
+export function sameWifi(a: WifiNetwork, b: WifiNetwork) {
+  return a.id === b.id && a.address === b.address && a.first === b.first && a.last === b.last;
+}
+
+function wifiError(name: string, message: string) {
+  return Object.assign(new Error(message), {name});
+}
+
+export function wifiChanged() {
+  return wifiError('WifiChanged', 'Wi-Fi changed. Search again on the logger’s network.');
+}
+
 export function wifiSubnet(address: string | null, mask: string | null): WifiNetwork {
   const ip = ipv4Number(address);
   const size = 2 ** 32 - ipv4Number(mask);
@@ -113,23 +131,25 @@ export function wifiSubnet(address: string | null, mask: string | null): WifiNet
   const range = privateRange(ip);
   if (!address || !range || !Number.isInteger(Math.log2(size)) || size <= 1 ||
       (size > 2 && (ip === base || ip === broadcast)) || privateRange(base) !== range || privateRange(broadcast) !== range) {
-    throw new Error('Join the logger’s private IPv4 Wi-Fi network so the phone can read its address and subnet.');
+    throw wifiError('WifiUnavailable', 'Join the logger’s private IPv4 Wi-Fi network so the phone can read its address and subnet.');
   }
   // A /31 link has two usable addresses. Larger subnets reserve both endpoints.
   return {address, first: size === 2 ? base : base + 1, last: size === 2 ? broadcast : broadcast - 1};
 }
 
 export async function currentWifi(signal: AbortSignal) {
-  checkActive(signal);
+  checkLocalIo(signal);
   if (Platform.OS === 'android') {
     const {id, address, prefix} = await androidWifi.current();
-    checkActive(signal);
+    checkLocalIo(signal);
     return {...wifiSubnet(address, ipv4Text(2 ** 32 - 2 ** (32 - prefix))), id};
   }
-  const state = await NetInfo.refresh();
-  checkActive(signal);
-  if (state.type !== 'wifi' || !state.isConnected) {
-    throw new Error('Connect this phone to the same Wi-Fi as the ShineWiFi-X logger.');
+  // iOS measures isConnected against its default internet route. Wi-Fi can
+  // still have an on-link IPv4 address while cellular carries internet traffic.
+  const state = await NetInfo.fetch('wifi');
+  checkLocalIo(signal);
+  if (state.type !== 'wifi' || !state.details?.ipAddress || state.details.ipAddress === '0.0.0.0') {
+    throw wifiError('NoWifi', 'Connect this phone to the same Wi-Fi as the ShineWiFi-X logger.');
   }
   return wifiSubnet(state.details.ipAddress, state.details.subnet);
 }
@@ -141,7 +161,7 @@ export function onSubnet(host: string, network: WifiNetwork) {
 
 export function checkHost(host: string, network: WifiNetwork) {
   if (!onSubnet(host, network)) {
-    throw new Error('Enter the logger’s IPv4 address on this phone’s current Wi-Fi subnet.');
+    throw wifiError('WrongSubnet', 'Enter the logger’s IPv4 address on this phone’s current Wi-Fi subnet.');
   }
 }
 

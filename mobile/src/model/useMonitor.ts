@@ -1,9 +1,10 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { AppState, Platform } from 'react-native';
 import { open } from '@op-engineering/op-sqlite';
 import * as network from '../logger';
 import { MonitorController } from './controller';
 import { MonitorStore } from './store';
+import { createPowerArchiveReader } from './powerArchive';
 
 export type { Target } from './store';
 export type { MonitorState } from './controller';
@@ -34,7 +35,16 @@ export function useMonitor() {
   return {...state, setAccountSerial: monitor.setAccountSerial,
     scan: monitor.scan, connect: monitor.connect, cancelScan: monitor.cancelScan,
     deferLoggerSetup: monitor.deferLoggerSetup, disconnect: monitor.disconnect, saveCounts: monitor.saveCounts, toggleSection: monitor.toggleSection,
-    history: monitor.history};
+    history: monitor.history, firstEnergy: monitor.firstEnergy,
+    connectionHistory: monitor.connectionHistory, setCloudReport: monitor.setCloudReport,
+    watchLocalPeak: monitor.watchLocalPeak};
 }
 
 export type MonitorModel = ReturnType<typeof useMonitor>;
+
+export function usePowerArchive({ready}: Pick<MonitorModel, 'ready'>, account?: {region: string; serial: string} | null) {
+  const store = localStore, region = account?.region, serial = account?.serial;
+  return useMemo(() => ready && store && region && serial
+    ? createPowerArchiveReader(store, region, serial)
+    : undefined, [ready, store, region, serial]);
+}

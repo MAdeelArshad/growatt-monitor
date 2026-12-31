@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {MonitorController} from './controller';
 import {MonitorStore} from './store';
-import {clearCloudCache, readCloudCache, readRetryAfter, saveRetryAfter, writeCloudCache} from './cloudCache';
+import {clearCloudCache, readCloudCache, readCloudPeak, readRetryAfter, saveRetryAfter, writeCloudCache} from './cloudCache';
 
 jest.mock('@op-engineering/op-sqlite', () => ({open: jest.fn()}));
 const {open} = require('@op-engineering/op-sqlite');
@@ -14,7 +14,10 @@ const {open} = require('@op-engineering/op-sqlite');
 function database(path = ':memory:') {
   const sqlite = new DatabaseSync(path);
   let previous = Promise.resolve();
-  const execute = async (query, parameters = []) => ({rows: sqlite.prepare(query).all(...parameters)});
+  const execute = async (query, parameters = []) => {
+    const rows = sqlite.prepare(query).all(...parameters);
+    return {rows, rowsAffected: sqlite.prepare('SELECT changes() AS count').get().count};
+  };
   return {
     close: () => sqlite.close(),
     transaction(action) {
@@ -61,7 +64,8 @@ test('SQLite restores readings, equipment, counts and continuous events for a ve
     expect(view.sample).toMatchObject({at: later, energyAt: at, todayKwh: 2.1});
     expect(view.groups.find(g => g.id === 'grid').at).toBe(at);
     expect(view.groups.find(g => g.id === 'energy').at).toBe(at);
-    await store.saveCounts(first.serial, {pv1: 8, pv2: 9});
+    const panelSetup = {pv1: 8, pv2: 9, ratedWatts: {pv1: 460, pv2: 415.5}};
+    await store.saveCounts(first.serial, panelSetup);
     await store.toggleSection('solar');
     expect((await store.select(second)).events).toEqual([]);
     const other = await store.record(second.serial, {sample: sample(at, 900)}, await store.select(second));
@@ -72,7 +76,7 @@ test('SQLite restores readings, equipment, counts and continuous events for a ve
     store = new MonitorStore(db);
     view = await store.initialize();
     expect(view.target).toEqual({...first, host: '192.0.2.3'});
-    expect(view).toMatchObject({counts: {pv1: 8, pv2: 9}, expanded: {solar: false}, since: at, faultAt: later});
+    expect(view).toMatchObject({counts: panelSetup, expanded: {solar: false}, since: at, faultAt: later});
     expect(view.groups.find(g => g.id === 'nameplate').at).toBeNull();
     expect(view.groups.find(g => g.id === 'output').at).toBe(later);
     expect(view.events[0]).toMatchObject({startedAt: at, lastSeenAt: later, endedAt: null});
@@ -114,18 +118,188 @@ test('today starts at local midnight while rolling windows include both endpoint
   } finally { db.close(); }
 });
 
-test('cache distinguishes regions and serials, and sign-out removes every cloud observation', async () => {
-  const db = database();
-  open.mockReturnValue(db);
+const timeout = {stage: 'connect', reason: 'timeout', elapsedMs: 2600, retryInMs: 3000};
+const outageTime = seconds => iso(Date.UTC(2026, 11, 28, 10, 0, seconds));
+
+test('connection journal groups concurrent retries and resumes the same run after reopening SQLite', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'mobile-connections-'));
+  const file = join(directory, 'monitor.sqlite');
+  let db = database(file);
   try {
-    await Promise.all([
-      writeCloudCache('eu', first.serial, 'EU first'), writeCloudCache('us', first.serial, 'US first'),
-      writeCloudCache('eu', second.serial, 'EU second'),
+    let store = new MonitorStore(db);
+    await store.initialize();
+    const write = (seconds, failure = timeout, cloud = null) =>
+      store.recordConnectionFailure(first.serial, first.host, failure, outageTime(-10), cloud, outageTime(seconds));
+    await Promise.all([write(0, timeout, outageTime(-20)), write(5)]);
+    db.close();
+    db = database(file);
+    store = new MonitorStore(db);
+    await store.initialize();
+    await write(12, {...timeout, elapsedMs: 2400, retryInMs: 12000, detail: 'private transport message'});
+    const [entry] = await store.connectionHistory(first.serial);
+    expect(await store.connectionHistory(first.serial)).toEqual([{
+      id: expect.any(Number), host: first.host, stage: 'connect', reason: 'timeout',
+      startedAt: outageTime(0), lastFailedAt: outageTime(12), attempts: 3, lastGoodAt: outageTime(-10),
+      recoveredAt: null, elapsedMs: 2400, retryInMs: 12000, cloudReportAt: outageTime(-20),
+    }]);
+    const mismatch = {...timeout, stage: 'identity', reason: 'different_serial'};
+    await write(25, mismatch);
+    await write(40);
+    await write(55, {...timeout, reason: 'refused'});
+    await store.recordConnectionFailure(first.serial, second.host, {...timeout, reason: 'refused'},
+      outageTime(-10), null, outageTime(70));
+    const runs = await store.connectionHistory(first.serial);
+    expect(runs.map(row => [row.host, row.stage, row.reason, row.attempts])).toEqual([
+      [second.host, 'connect', 'refused', 1], [first.host, 'connect', 'refused', 1],
+      [first.host, 'connect', 'timeout', 1], [first.host, 'identity', 'different_serial', 1],
+      [first.host, 'connect', 'timeout', 3],
     ]);
-    expect(await readCloudCache('eu', first.serial)).toBe('EU first');
-    expect(await readCloudCache('us', first.serial)).toBe('US first');
-    expect(await readCloudCache('eu', second.serial)).toBe('EU second');
+    expect(runs[4].id).toBe(entry.id);
+    expect(runs.every(row => row.recoveredAt === null)).toBe(true);
+    expect(await store.recoverConnection(first.serial, outageTime(72), null)).toBe(true);
+    expect(await store.recoverConnection(first.serial, outageTime(80), null)).toBe(false);
+    expect((await store.connectionHistory(first.serial)).every(row => row.recoveredAt === outageTime(72))).toBe(true);
+    await store.recordConnectionFailure(first.serial, second.host, {...timeout, reason: 'refused'},
+      outageTime(72), outageTime(60), outageTime(90));
+    const after = await store.connectionHistory(first.serial);
+    expect(after).toHaveLength(6);
+    expect(after[0]).toMatchObject({attempts: 1, recoveredAt: null, cloudReportAt: outageTime(60)});
+  } finally {
+    db.close();
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+test('connection journal tracks newer cloud measurements for the active stage and keeps recovered evidence', async () => {
+  const db = database();
+  try {
+    const store = new MonitorStore(db);
+    await store.initialize();
+    await store.recordConnectionFailure(first.serial, first.host, timeout, null, 'invalid', outageTime(0));
+    expect((await store.connectionHistory(first.serial))[0].cloudReportAt).toBeNull();
+    expect(await store.observeCloudReport(first.serial, 'invalid')).toBe(false);
+    expect(await store.observeCloudReport(first.serial, outageTime(5))).toBe(true);
+    expect(await store.observeCloudReport(first.serial, outageTime(5))).toBe(false);
+    expect(await store.observeCloudReport(first.serial, outageTime(2))).toBe(false);
+    await store.recordConnectionFailure(first.serial, first.host, timeout, null, outageTime(1), outageTime(10));
+    await store.recordConnectionFailure(first.serial, first.host, {...timeout, stage: 'power'}, null, null, outageTime(20));
+    expect(await store.observeCloudReport(first.serial, '2026-12-28T14:00:23+04:00')).toBe(true);
+    await store.recoverConnection(first.serial, outageTime(30), outageTime(28));
+    expect(await store.observeCloudReport(first.serial, outageTime(34))).toBe(false);
+    const rows = await store.connectionHistory(first.serial);
+    expect(rows.map(row => row.cloudReportAt)).toEqual([outageTime(28), outageTime(5)]);
+  } finally { db.close(); }
+});
+
+test('connection journal retains 100 recent rows per serial and isolates cloud updates and recoveries', async () => {
+  const db = database();
+  try {
+    const store = new MonitorStore(db);
+    await store.initialize();
+    await store.recordConnectionFailure(second.serial, first.host, timeout, null, null, outageTime(0));
+    for (let i = 0; i < 105; i++) {
+      const failure = {...timeout, reason: i % 2 ? 'refused' : 'timeout'};
+      await store.recordConnectionFailure(first.serial, first.host, failure, null, null, outageTime(i));
+    }
+    await store.observeCloudReport(first.serial, outageTime(103));
+    await store.recoverConnection(first.serial, outageTime(106), null);
+    const recent = await store.connectionHistory(first.serial);
+    expect(recent).toHaveLength(100);
+    expect(recent[0]).toMatchObject({startedAt: outageTime(104), cloudReportAt: outageTime(103)});
+    expect(recent[99].startedAt).toBe(outageTime(5));
+    expect(await store.connectionHistory(second.serial)).toEqual([expect.objectContaining({
+      host: first.host, stage: 'connect', attempts: 1, recoveredAt: null, cloudReportAt: null,
+    })]);
+    // A result limit alone would leave unbounded diagnostics on the phone.
+    await db.transaction(async tx => {
+      const {rows} = await tx.execute('SELECT count(*) AS count FROM connection_history');
+      expect(rows[0].count).toBe(101);
+    });
+  } finally { db.close(); }
+});
+
+test('saved local peak includes pre-upgrade samples for the selected inverter and streams new commits', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'observed-peak-'));
+  const file = join(directory, 'monitor.sqlite');
+  const now = Date.parse('2026-12-29T11:00:00Z');
+  const earliest = '2026-12-28T19:00:00.000Z';
+  const earlyPeak = '2026-12-28T19:30:00.000Z';
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+  let db = database(file);
+  try {
+    await db.transaction(async tx => {
+      await tx.execute('CREATE TABLE samples (serial TEXT, at TEXT, acW REAL NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(serial, at))');
+      for (const [serial, at, watts] of [
+        [first.serial, '2026-12-28T18:59:00.000Z', 999],
+        [first.serial, earlyPeak, 40],
+        [first.serial, '2026-12-29T07:10:00.000Z', 40],
+        [first.serial, '2026-12-29T10:15:00.000Z', 0],
+        [first.serial, '2026-12-29T12:15:00.000Z', 999],
+        [second.serial, earlyPeak, 800],
+      ]) await tx.execute('INSERT INTO samples VALUES (?,?,?,?)', [serial, at, watts, JSON.stringify(sample(at, watts))]);
+    });
+    db.close();
+    db = database(file);
+    const store = new MonitorStore(db);
+    const view = await store.initialize();
+    const receive = jest.fn();
+    const stop = store.watchLocalPeak(first.serial, earliest, now, receive);
+    await db.transaction(async () => {});
+    expect(receive.mock.calls).toEqual([[{acW: 40, at: earlyPeak, source: 'local'}]]);
+    const at = '2026-12-29T10:59:00.000Z';
+    await store.record(first.serial, {sample: sample(at, 70)}, view);
+    await store.record(first.serial, {sample: sample(at, 9999)}, view);
+    await store.record(second.serial, {sample: sample(at, 90)}, view);
+    expect(receive).toHaveBeenCalledTimes(2);
+    expect(receive).toHaveBeenLastCalledWith({acW: 70, at, source: 'local'});
+    stop();
+    await store.record(first.serial, {sample: sample(iso(now), 110)}, view);
+    expect(receive).toHaveBeenCalledTimes(2);
+  } finally { clock.mockRestore(); db.close(); rmSync(directory, {recursive: true, force: true}); }
+});
+
+test('cloud cache migrates measured power and isolates plant-day readings, regions, serials and sign-out', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cloud-peak-'));
+  const file = join(directory, 'cache.sqlite');
+  const db = database(file);
+  open.mockReturnValue(db);
+  const now = Date.parse('2026-12-29T08:00:00Z');
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+  const start = '2026-12-28T19:00:00.000Z';
+  const at = '2026-12-29T07:45:00.000Z';
+  const report = (serial, watts, time = at) => JSON.stringify({serial, acW: watts, at: time, receivedAt: iso(now)});
+  try {
+    const previous = report(first.serial, 150, '2026-12-28T23:30:00+04:00');
+    await db.transaction(async tx => {
+      await tx.execute('CREATE TABLE observations(region TEXT, serial TEXT, payload TEXT, PRIMARY KEY(region, serial))');
+      await tx.execute('INSERT INTO observations VALUES (?,?,?)', ['eu', first.serial, previous]);
+    });
+    const best = {acW: 150, at: '2026-12-28T19:30:00.000Z', source: 'cloud'};
+    expect(await readCloudPeak('eu', first.serial, start, now)).toEqual(best);
+    await Promise.all([
+      writeCloudCache('eu', first.serial, report(first.serial, 75)),
+      writeCloudCache('us', first.serial, report(first.serial, 0)),
+      writeCloudCache('eu', second.serial, report(second.serial, 500)),
+    ]);
+    expect(await readCloudCache('eu', first.serial)).toBe(report(first.serial, 75));
+    expect(await readCloudCache('us', first.serial)).toBe(report(first.serial, 0));
+    expect(await readCloudCache('eu', second.serial)).toBe(report(second.serial, 500));
     expect(await readCloudCache('us', second.serial)).toBeNull();
+    for (const other of [report(first.serial, 999, '2026-12-28T18:59:59Z'), report(first.serial, 900, iso(now + 1)),
+      report(first.serial, 900, null), report(second.serial, 990), report(first.serial, 999, '2026-12-29T07:40:00')]) {
+      await writeCloudCache('eu', first.serial, other);
+    }
+    expect(await readCloudPeak('eu', first.serial, start, now)).toEqual(best);
+    expect(await readCloudPeak('us', first.serial, start, now)).toEqual({acW: 0, at, source: 'cloud'});
+    expect(await readCloudPeak('eu', second.serial, start, now)).toEqual({acW: 500, at, source: 'cloud'});
+    expect(await readCloudPeak('us', second.serial, start, now)).toBeNull();
+    const reopened = database(file);
+    try {
+      await jest.isolateModulesAsync(async () => {
+        require('@op-engineering/op-sqlite').open.mockReturnValue(reopened);
+        expect(await require('./cloudCache').readCloudPeak('eu', first.serial, start, now)).toEqual(best);
+      });
+    } finally { reopened.close(); }
     expect(await readRetryAfter('login')).toBe(0);
     await saveRetryAfter('login', 420000);
     await saveRetryAfter('login', 300000);
@@ -133,7 +307,8 @@ test('cache distinguishes regions and serials, and sign-out removes every cloud 
     expect(await readRetryAfter('login')).toBe(420000);
     expect(await readCloudCache('eu', first.serial)).toBeNull();
     expect(await readCloudCache('us', first.serial)).toBeNull();
-  } finally { db.close(); }
+    expect(await readCloudPeak('eu', first.serial, start, now)).toBeNull();
+  } finally { clock.mockRestore(); db.close(); rmSync(directory, {recursive: true, force: true}); }
 });
 
 test('background aborts scans and samples, and switching serials waits for teardown and discards late callbacks', async () => {
@@ -415,16 +590,26 @@ test('cloud-only setup choice and PV counts persist separately for each inverter
     expect(model.snapshot().loggerSetup).toBe('offer');
     await model.deferLoggerSetup();
     await model.saveCounts({pv1: 7, pv2: 5});
+    const ratedWatts = {pv1: 525, pv2: 405.5};
+    await model.saveCounts({pv1: 7, pv2: 5, ratedWatts});
+    await expect(model.saveCounts({pv1: 7, pv2: 5, ratedWatts:{pv1: 0, pv2:null}})).rejects.toThrow();
+    await model.saveCounts({pv1: 8, pv2: 5});
+    expect(model.snapshot().counts).toEqual({pv1: 8, pv2: 5, ratedWatts});
     model.toggleSection('grid');
     await turn();
-    expect(model.snapshot()).toMatchObject({loggerSetup:'done', counts:{pv1:7,pv2:5}, expanded:{grid:true}});
+    expect(model.snapshot()).toMatchObject({loggerSetup:'done', counts:{pv1:8,pv2:5,ratedWatts}, expanded:{grid:true}});
     model.setAccountSerial(second.serial);
     await turn();
     expect(model.snapshot()).toMatchObject({loggerSetup:'offer', counts:{pv1:null,pv2:null}});
     expect(model.snapshot().expanded.grid).not.toBe(true);
     model.setAccountSerial(first.serial);
     await turn();
-    expect(model.snapshot()).toMatchObject({loggerSetup:'done', counts:{pv1:7,pv2:5}, expanded:{grid:true}});
+    expect(model.snapshot()).toMatchObject({loggerSetup:'done', counts:{pv1:8,pv2:5,ratedWatts}, expanded:{grid:true}});
+    const reopened = new MonitorStore(db);
+    expect((await reopened.preferences(first.serial)).counts.ratedWatts).toEqual(ratedWatts);
+    expect((await reopened.preferences(second.serial)).counts.ratedWatts).toBeUndefined();
+    await model.saveCounts({pv1:8, pv2:5, ratedWatts:{pv1:null, pv2:null}});
+    expect((await reopened.preferences(first.serial)).counts.ratedWatts).toEqual({pv1:null, pv2:null});
     expect(network.monitor).not.toHaveBeenCalled();
   } finally { model.setForeground(false); db.close(); }
 });
@@ -445,4 +630,40 @@ test('changing the logger address preserves the last verified target until its r
     expect(model.snapshot().target).toEqual(replacement);
     expect(model.snapshot().loggerSetup).toBe('done');
   } finally { close(); }
+});
+
+test('a single serial-verified discovery is saved before monitoring without another pairing handshake', async () => {
+  const {model, network, grant, close} = permissionFixture();
+  try {
+    await turn();
+    grant();
+    network.discover.mockResolvedValueOnce([second]);
+    expect(await model.scan(first.serial)).toEqual([]);
+    expect(model.snapshot().target).toBeNull();
+    await expect(model.scan(first.serial)).resolves.toEqual([first]);
+    expect(model.snapshot()).toMatchObject({target: first, loggerSetup: 'done'});
+    expect(network.verify).not.toHaveBeenCalled();
+    expect(network.monitor).toHaveBeenCalledWith(first, expect.anything(), expect.any(Function));
+  } finally { close(); }
+});
+
+test('month-start counters use the earliest energy group for the selected serial, including pre-upgrade data', async () => {
+  const db = database();
+  try {
+    const store = new MonitorStore(db);
+    await store.initialize();
+    const start = '2026-12-01T00:00:00.000Z';
+    const dates = ['2026-11-30T23:30:00.000Z', '2026-12-01T13:15:00.000Z', '2026-12-20T13:00:00.000Z'];
+    for (const [i, at] of dates.entries()) {
+      const group = {id: 'energy', at, rows: [
+        {label: 'Lifetime AC energy', value: 89 + i, unit: 'kWh'},
+        {label: 'AC energy today', value: i, unit: 'kWh'},
+      ]};
+      await db.transaction(tx => tx.execute('INSERT INTO group_readings VALUES (?, ?, ?, ?)', [first.serial, 'energy', at, JSON.stringify(group)]));
+    }
+    expect((await store.firstEnergy(first.serial, start)).at).toBe(dates[1]);
+    expect(await store.firstEnergy(second.serial, start)).toBeNull();
+    expect(await store.firstEnergy(first.serial, '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z')).toBeNull();
+    expect(await store.firstEnergy(first.serial, start, dates[1])).toBeNull();
+  } finally { db.close(); }
 });

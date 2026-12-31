@@ -32,7 +32,11 @@ test('Nest serves the dashboard, typed overview, recent history and observed eve
     assert.equal(await statusWithHost('/api/overview', host), 403);
     assert.equal(await statusWithHost('/', host), 403);
   }
-  assert.match(await (await get('/')).text(), /Dashboard fixture/);
+  const dashboard = await get('/');
+  assert.match(dashboard.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  assert.equal(dashboard.headers.get('cross-origin-resource-policy'), 'same-origin');
+  assert.equal(dashboard.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(await dashboard.text(), /Dashboard fixture/);
   assert.match(await (await get('/faults')).text(), /Dashboard fixture/);
   assert.match(await (await get('/device')).text(), /Dashboard fixture/);
   const device = await get('/api/device');

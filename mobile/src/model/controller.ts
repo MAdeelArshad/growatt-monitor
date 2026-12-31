@@ -1,13 +1,18 @@
-import { isPanelCounts, type PanelCounts } from '../../../server/panel-counts';
+import { isPanelCounts } from '../../../server/panel-counts';
+import {validRatings, type PanelSettings} from './panelSettings';
 import type { HistoryRange } from '../../../server/types';
+import type {ObservedPeak} from './observedPeak';
 import type * as logger from '../logger';
 import { emptyReadings, type DeviceSnapshot, type MonitorStore, type Target } from './store';
 
 export interface MonitorState extends DeviceSnapshot {
+  diagnosticsSerial: string | null;
+  diagnosticsRevision: number;
+  diagnosticsError: boolean;
   ready: boolean;
   loggerSetup: 'loading' | 'offer' | 'done';
   target: Target | null;
-  status: string;
+  status: logger.LoggerStatus | 'paused' | 'storage_error';
   expanded: Record<string, boolean>;
   progress: {checked: number; total: number} | null;
 }
@@ -31,11 +36,13 @@ function checkSignal(signal: AbortSignal) {
 export class MonitorController {
   private state: MonitorState = {
     ...emptyReadings(), ready: false, status: 'unconfigured', target: null,
+    diagnosticsSerial: null, diagnosticsRevision: 0, diagnosticsError: false,
     progress: null, expanded: {solar: true}, loggerSetup: 'loading',
   };
   private readonly listeners = new Set<() => void>();
   private visible = this.state;
   private accountSerial: string | null = null;
+  private cloudReportAt: string | null = null;
   private preferences?: Awaited<ReturnType<MonitorStore['preferences']>>;
   private selection = 0;
   private foreground = false;
@@ -130,11 +137,12 @@ export class MonitorController {
   setAccountSerial = (serial: string | null) => {
     if (this.accountSerial === serial) return;
     this.accountSerial = serial;
+    this.cloudReportAt = null;
     this.selection++;
     this.preferences = undefined;
     this.abort();
     const status = this.state.status === 'storage_error' ? 'storage_error' : this.idleStatus(this.state.target);
-    this.update({progress: null, status});
+    this.update({progress: null, status, diagnosticsSerial: serial, diagnosticsError: false, diagnosticsRevision: 0});
     this.loadPreferences();
     this.startMonitor();
   };
@@ -192,14 +200,32 @@ export class MonitorController {
       // to the foreground. Resolve the selected serial after that write finishes.
       const {target} = this.state;
       if (!target || target.serial !== this.accountSerial) return;
+      // The previous run may have left an open incident in SQLite.
+      let checkRecovery = true;
       this.update({status: 'connecting', progress: null});
       await this.network.monitor(target, signal, async next => {
         if (signal.aborted) return;
+        const {failure} = next;
+        if (failure && this.store) {
+          checkRecovery = true;
+          const at = new Date().toISOString();
+          const lastGoodAt = this.state.sample?.at ?? null;
+          await this.writeDiagnostic(target.serial, db => db.recordConnectionFailure(
+            target.serial, target.host, failure, lastGoodAt, this.cloudReportAt, at,
+          ));
+        }
         if (next.sample || next.groups?.length || next.codes) {
+          const previousSampleAt = this.state.sample?.at;
           const readings = await this.persistence(db => db.record(target.serial, next, this.state));
           // A write may commit just as the app is suspended. Retain the saved
           // readings for this serial, without marking the suspended session live.
           this.update(readings);
+          if (next.sample && checkRecovery && readings.sample?.at === next.sample.at &&
+              (!previousSampleAt || next.sample.at > previousSampleAt)) {
+            const at = next.sample.at;
+            const cloudAt = target.serial === this.accountSerial ? this.cloudReportAt : null;
+            checkRecovery = !await this.writeDiagnostic(target.serial, db => db.recoverConnection(target.serial, at, cloudAt));
+          }
         }
         if (signal.aborted) return;
         if (next.status) {
@@ -236,6 +262,15 @@ export class MonitorController {
     }
   }
 
+  private async saveVerified(target: Target, signal: AbortSignal) {
+    checkSignal(signal);
+    this.canConnect(target.serial);
+    const saved = await this.persistence(db => db.select(target));
+    if (target.serial === this.accountSerial && this.preferences) this.preferences.setupDone = true;
+    this.update({...saved, target, status: this.idleStatus(target)});
+    if (target.serial !== this.accountSerial) checkSignal(signal);
+  }
+
   scan = async (serial: string): Promise<Target[]> => {
     this.canConnect(serial);
     const status = this.visible.target ? 'stale' : 'unconfigured';
@@ -246,7 +281,11 @@ export class MonitorController {
         if (!signal.aborted) this.update({progress: {checked, total}});
       }, this.visible.target?.host);
       checkSignal(signal);
-      return found;
+      const verified = found.filter(target => target.serial === serial);
+      // Discovery already verified the serial and rechecked the Wi-Fi subnet.
+      // Save that match within this operation; monitoring verifies it again before reading power.
+      if (verified.length === 1) await this.saveVerified(verified[0], signal);
+      return verified;
     }, true);
   };
 
@@ -270,11 +309,7 @@ export class MonitorController {
         }
         throw error;
       }
-      checkSignal(signal);
-      const saved = await this.persistence(db => db.select(target));
-      if (target.serial === this.accountSerial && this.preferences) this.preferences.setupDone = true;
-      this.update({...saved, target, status: this.idleStatus(target)});
-      if (target.serial !== this.accountSerial) checkSignal(signal);
+      await this.saveVerified(target, signal);
     }, true);
   };
 
@@ -296,13 +331,15 @@ export class MonitorController {
     }
   };
 
-  saveCounts = async (counts: PanelCounts) => {
+  saveCounts = async (counts: PanelSettings) => {
     if (!isPanelCounts(counts)) throw new Error('Enter a positive whole number for each configured string.');
+    if (counts.ratedWatts !== undefined && !validRatings(counts.ratedWatts))
+      throw new Error('Enter positive rated watts per panel, or leave the rating blank.');
     const serial = this.accountSerial;
     if (!serial) throw new Error('Choose your Growatt inverter first.');
-    await this.persistence(db => db.saveCounts(serial, counts));
+    const saved = await this.persistence(db => db.saveCounts(serial, counts));
     if (this.accountSerial === serial && this.preferences) {
-      this.preferences.counts = counts;
+      this.preferences.counts = saved;
       this.update({});
     }
   };
@@ -326,5 +363,54 @@ export class MonitorController {
     if (!serial) return [];
     const points = await this.persistence(db => db.history(serial, range));
     return serial === this.visible.target?.serial ? points : [];
+  };
+
+  private async writeDiagnostic(serial: string, write: (db: MonitorStore) => Promise<boolean | void>) {
+    if (!this.store) return false;
+    const selection = this.selection;
+    try {
+      const changed = await write(this.store);
+      if (changed !== false && serial === this.accountSerial && selection === this.selection) {
+        this.update({diagnosticsRevision: this.state.diagnosticsRevision + 1});
+      }
+      return true;
+    } catch {
+      // Losing diagnostic history must not disconnect a working logger.
+      if (serial === this.accountSerial && selection === this.selection) this.update({diagnosticsError: true});
+      return false;
+    }
+  }
+
+  setCloudReport = (serial: string, at: string) => {
+    if (serial !== this.accountSerial || !/(?:Z|[+-]\d\d:\d\d)$/i.test(at)) return;
+    const time = Date.parse(at);
+    if (!Number.isFinite(time) || (this.cloudReportAt && time <= Date.parse(this.cloudReportAt))) return;
+    this.cloudReportAt = new Date(time).toISOString();
+    const observed = this.cloudReportAt;
+    return this.writeDiagnostic(serial, db => db.observeCloudReport(serial, observed));
+  };
+
+  connectionHistory = async () => {
+    const serial = this.accountSerial;
+    const selection = this.selection;
+    if (!serial) return [];
+    if (!this.store) throw new Error('Connection history is unavailable.');
+    const history = await this.store.connectionHistory(serial);
+    return selection === this.selection ? history : [];
+  };
+
+  watchLocalPeak = (serial: string, start: string, through: number, receive: (point: ObservedPeak) => void) => {
+    if (serial !== this.accountSerial || !this.store) return;
+    const selection = this.selection;
+    return this.store.watchLocalPeak(serial, start, through, point => {
+      if (selection === this.selection) receive(point);
+    });
+  };
+
+  firstEnergy = async (start: string, end?: string) => {
+    const serial = this.visible.target?.serial;
+    if (!serial) return null;
+    const first = await this.persistence(db => db.firstEnergy(serial, start, end));
+    return this.visible.target?.serial === serial ? first : null;
   };
 }

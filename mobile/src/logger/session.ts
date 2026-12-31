@@ -1,34 +1,47 @@
 import {Buffer} from 'buffer';
 import {Platform} from 'react-native';
 import {androidWifi} from './androidWifi';
-import TcpSocket from 'react-native-tcp-socket';
+import {createTcpSocket} from './tcpSocket';
 import {
   blocks, decode, decodePower, equipmentBlocks, equipmentGroup, type EquipmentId,
 } from '../../../server/measurements';
 import type {MeasurementId, Observation} from '../../../server/types';
-import {aborted, checkActive, checkHost, checkSerial, nowMs, pause, permissionError, type WifiNetwork} from './network';
+import {aborted, checkLocalIo, checkHost, checkSerial, nowMs, pause, permissionError, wifiChanged, type WifiNetwork} from './network';
 
 export interface Target {
   host: string;
   serial: string;
 }
 
-function networkError(error: Error) {
-  if ((error as Error & {code?: string}).code === 'WifiChanged') {
-    error.name = 'WifiChanged';
-    return error;
+type SocketFailureReason = 'timeout' | 'refused' | 'no_route' | 'closed' | 'protocol' | 'unknown';
+
+export class SocketFailure extends Error {
+  constructor(readonly reason: SocketFailureReason, message: string) {
+    super(message);
   }
-  if (/permission|denied|not permitted|EACCES|EPERM/i.test(error.message)) {
+}
+
+function networkError(error: Error & {code?: string}) {
+  if (error.code === 'WifiChanged') return wifiChanged();
+  // Android's bridge supplies Java exception names. The iOS socket library
+  // only supplies a localized description. Keep unrecognized causes unknown.
+  const description = [error.code, error.name, error.message].join(' ');
+  if (/\b(EACCES|EPERM|permission denied|access denied|not permitted|prohibited)\b/i.test(description)) {
     return permissionError();
   }
-  return new Error('Cannot reach the logger. Check its IP address, Wi-Fi connection and local network permission.');
+  let reason: SocketFailureReason = 'unknown';
+  if (/\b(ETIMEDOUT|SocketTimeoutException|timed out)\b/i.test(description)) reason = 'timeout';
+  else if (/\b(ECONNREFUSED|connection refused)\b/i.test(description)) reason = 'refused';
+  else if (/\b(ENETUNREACH|EHOSTUNREACH|NoRouteToHostException|no route to host|network is unreachable)\b/i.test(description)) reason = 'no_route';
+  else if (error.code === 'Closed' || /\b(EOFException|ECONNRESET|EPIPE|broken pipe|connection reset|socket closed|closed the connection|socket disconnected)\b/i.test(description)) reason = 'closed';
+  return new SocketFailure(reason, 'Cannot reach the logger. Check its IP address, Wi-Fi connection and local network permission.');
 }
 
 let nextAndroidId = 0;
 
 export class LoggerSession {
   private readonly androidId = Platform.OS === 'android' ? ++nextAndroidId : undefined;
-  private readonly socket = Platform.OS === 'android' ? undefined : new TcpSocket.Socket();
+  private readonly socket = this.androidId === undefined ? createTcpSocket() : undefined;
   private failure?: Error;
   private rejectPending?: (error: Error) => void;
   private receive?: (chunk: Uint8Array) => void;
@@ -42,10 +55,10 @@ export class LoggerSession {
     this.socket.allowHalfOpen = true;
     this.socket.on('error', error => this.close(networkError(error)));
     this.socket.on('end', () => this.close());
-    this.socket.on('close', () => this.finish(new Error('The logger closed the connection.')));
+    this.socket.on('close', () => this.finish(new SocketFailure('closed', 'The logger closed the connection.')));
     this.socket.on('data', chunk => {
       if (!this.receive || typeof chunk === 'string') {
-        this.close(new Error('Unexpected data from the logger.'));
+        this.close(new SocketFailure('protocol', 'Unexpected data from the logger.'));
       } else {
         this.receive(chunk);
       }
@@ -53,27 +66,29 @@ export class LoggerSession {
   }
 
   static async open(target: Target, network: WifiNetwork, signal: AbortSignal, timeout = 4000) {
-    checkActive(signal);
+    checkLocalIo(signal);
     checkHost(target.host, network);
     checkSerial(target.serial);
     const session = new LoggerSession(signal);
+    let connected = false;
     try {
-      await session.waitFor<void>(timeout + 300, connected => {
+      await session.waitFor<void>(timeout + 300, ready => {
         const confirm = (actual?: string) => {
           if (actual !== network.address) {
-            const error = new Error('Wi-Fi changed. Search again on the logger’s network.');
-            error.name = 'WifiChanged';
-            session.close(error);
+            session.close(wifiChanged());
             return;
           }
-          connected();
+          connected = true;
+          ready();
         };
         if (session.androidId !== undefined && network.id) {
           androidWifi.connect(session.androidId, network.id, network.address, target.host, timeout)
             .then(confirm, error => session.close(networkError(error)));
         } else if (session.socket) {
           session.socket.connect({
-            host: target.host, port: 502, localAddress: network.address, connectTimeout: timeout,
+            host: target.host, port: 502, localAddress: network.address,
+            // The iOS bridge truncates milliseconds to whole seconds; JS enforces the shorter deadline.
+            connectTimeout: Math.ceil(timeout / 1000) * 1000,
           }, () => confirm(session.socket?.localAddress));
         } else {
           throw new Error('Missing Wi-Fi connection.');
@@ -91,10 +106,11 @@ export class LoggerSession {
         error.name = 'IdentityMismatch';
         throw error;
       }
-      checkActive(signal);
+      checkLocalIo(signal);
       return session;
     } catch (error) {
       session.close();
+      if (!connected && error instanceof Error && error.name === 'Error') error.name = 'LoggerUnreachable';
       throw error;
     }
   }
@@ -108,7 +124,7 @@ export class LoggerSession {
     this.rejectPending?.(error);
   }
 
-  close(error = new Error('Logger connection closed.')) {
+  close(error: Error = new SocketFailure('closed', 'Logger connection closed.')) {
     if (!this.failure) {
       this.finish(error);
       if (this.androidId !== undefined) androidWifi.close(this.androidId);
@@ -117,7 +133,7 @@ export class LoggerSession {
   }
 
   private waitFor<T>(timeout: number, start: (done: (value: T) => void) => void): Promise<T> {
-    checkActive(this.signal);
+    checkLocalIo(this.signal);
     if (this.failure) {
       throw this.failure;
     }
@@ -126,7 +142,7 @@ export class LoggerSession {
     }
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(
-        () => this.close(new Error('The logger did not reply in time. Check Wi-Fi and local network access.')),
+        () => this.close(new SocketFailure('timeout', 'The logger did not reply in time. Check Wi-Fi and local network access.')),
         Math.max(1, Math.ceil(timeout)),
       );
       const clear = () => {
@@ -154,9 +170,10 @@ export class LoggerSession {
 
   private async read(fn: 3 | 4, start: number, count: number, deadline = Infinity) {
     await pause(60 - (nowMs() - this.lastReply), this.signal);
+    checkLocalIo(this.signal);
     const remaining = deadline - nowMs();
     if (remaining <= 0) {
-      throw new Error('The logger read exceeded its polling interval.');
+      throw new SocketFailure('timeout', 'The logger read exceeded its polling interval.');
     }
     const transaction = (this.transaction + 1) % 65536;
     this.transaction = transaction;
@@ -173,7 +190,7 @@ export class LoggerSession {
       let received = 0;
       this.receive = chunk => {
         if (received + chunk.length > frame.length) {
-          this.close(new Error('Unexpected logger response length.'));
+          this.close(new SocketFailure('protocol', 'Unexpected logger response length.'));
           return;
         }
         frame.set(chunk, received);
@@ -184,14 +201,14 @@ export class LoggerSession {
         const size = 6 + frame.readUInt16BE(4);
         if (frame.readUInt16BE(0) !== transaction || frame.readUInt16BE(2) !== 0 || frame[6] !== 1 ||
             (size !== frame.length && size !== 9) || received > size) {
-          this.close(new Error('Invalid logger response header.'));
+          this.close(new SocketFailure('protocol', 'Invalid logger response header.'));
           return;
         }
         if (received < size) {
           return;
         }
         if (size !== frame.length || frame[7] !== fn || frame[8] !== count * 2) {
-          this.close(new Error('The logger rejected the register read or returned invalid data.'));
+          this.close(new SocketFailure('protocol', 'The logger rejected the register read or returned invalid data.'));
           return;
         }
         this.lastReply = nowMs();

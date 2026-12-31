@@ -1,7 +1,8 @@
+import { cloudTemperatures } from './temperatureLabels';
 import React, { createContext, useContext, useState } from 'react';
-import { reportedPower } from '../cloud/reportPower';
+import { recentReport, reportedPower } from '../cloud/reportPower';
+import { inverterEfficiency } from '../model/inverterEfficiency';
 import {
-  FlatList,
   Keyboard,
   KeyboardAvoidingView,
   Linking,
@@ -21,7 +22,8 @@ import {
 } from '../cloud/useGrowattCloud';
 import { observed } from '../../../web/format';
 import type { Equipment } from './Device';
-import { Chart } from './Chart';
+import type { LivePowerSession } from '../livePowerSession';
+import type { usePowerArchiveNavigation } from './usePowerArchiveNavigation';
 import {
   ElectricalReadings,
   OverviewCardTitle,
@@ -197,6 +199,7 @@ export function Account() {
               value={token}
               onChangeText={setToken}
               secureTextEntry
+              maxLength={2048}
               autoCorrect={false}
               autoCapitalize="none"
               autoComplete="off"
@@ -290,62 +293,70 @@ function reportTime(report: Pick<CloudReading, 'at' | 'plantTime'>, now: number)
 }
 
 export function CloudOverview({
+  liveSession,
+  archive,
   pair,
   details,
   open,
   toEvents,
   hasLocal,
 }: {
+  liveSession: LivePowerSession;
+  archive?: ReturnType<typeof usePowerArchiveNavigation>;
   pair: () => void;
   details: () => void;
   open: (id: Equipment) => void;
   toEvents: () => void;
   hasLocal: boolean;
 }) {
-  const { cloud, cloudError, cloudRetryAt, account } = useCloud();
-  const { status, groups, since } = useData();
+  const { cloud, cloudError, cloudRetryAt, offlineResponseAt, account, plantOverviewTotals } = useCloud();
+  const { status } = useData();
+  const [chartDragging, setChartDragging] = useState(false);
   const now = useContext(ClockContext);
   const power = reportedPower(cloud);
+  const historicalPower = cloud?.lastPower || (cloud?.loggerLost && !recentReport(power?.at, now)) || (cloud && cloudError);
   const stamp = cloud ? reportTime(cloud, now) : 'Awaiting first cloud reading';
   const grid = cloud?.groups.find(group => group.id === 'grid');
   const output = cloud?.groups.find(group => group.id === 'output');
   const state = cloud?.groups
     .find(group => group.id === 'status')
     ?.rows.find(row => row.label === 'Operating state');
-  const thermal = cloud?.groups.find(group => group.id === 'thermal');
+  const thermal = cloudTemperatures(cloud);
   const pvW = readingValue(output, 'Total PV input power', 'W');
+  const outputFresh = !!cloud && cloud.serial === account?.serial &&
+    !cloud.loggerLost && !offlineResponseAt && !cloudError && recentReport(output?.at, now);
+  const solarFresh = outputFresh && !cloud.fromCache;
+  const efficiency = outputFresh && !cloud.lastPower && output?.at === cloud.at
+    ? inverterEfficiency(readingValue(output, 'AC output power', 'W'), pvW)
+    : null;
   const gridHz = readingValue(grid, 'Grid frequency', 'Hz');
   const meters = { pvW, acW: cloud?.acW ?? null, gridHz };
-  const nameplate = hasLocal
-    ? groups.find(group => group.id === 'nameplate')
-    : undefined;
   const alarms = cloud?.alarms;
   return (
-    <ScrollView style={s.page} contentContainerStyle={s.container}>
+    <ScrollView style={s.page} contentContainerStyle={s.container} scrollEnabled={!chartDragging}>
       <OverviewHeading now={now} />
-      {!!cloudError && (
+      {!!cloudError && !offlineResponseAt && (
         <Note error={!cloudRetryAt}>
           {cloudError}
           {cloud ? ' Showing the last saved cloud report.' : ''}
         </Note>
       )}
       <ProductionSummary
-        heading={cloud?.lastPower ? 'Last reported AC output' : 'Reported AC output'}
+        liveSession={liveSession}
+        archive={archive}
+        onChartDrag={setChartDragging}
+        account={account}
+        cloud={cloud}
+        readPlantTotals={plantOverviewTotals}
+        heading={historicalPower ? 'Last reported AC output' : 'Reported AC output'}
+        efficiency={efficiency}
         stamp={power ? reportTime(power, now) : 'No measured power available'}
-        ratedKw={readingValue(nameplate, 'Rated AC output', 'kW')}
-        energyTitle="Daily energy at last report"
-        energyKwh={cloud?.todayKwh ?? null}
-        energyStamp={
-          cloud?.todayKwh == null ? 'Daily energy unavailable' : stamp
-        }
         {...meters}
         acW={power?.acW ?? null}
         open={open}
         live={false}
+        solarFresh={solarFresh}
       />
-      {hasLocal && !!since && (
-        <Chart source="Local logger history saved on this phone" />
-      )}
       <View style={s.card}>
         <OverviewCardTitle
           title="Inverter status"
@@ -355,8 +366,9 @@ export function CloudOverview({
         <Text style={s.note}>
           {state?.value == null
             ? 'Operating state unavailable'
-            : 'Reported state · ' + reading(state)}
+            : 'Inverter at last report · ' + reading(state)}
         </Text>
+        {state?.value != null && <Text style={s.small}>{stamp}</Text>}
         <TemperatureTiles
           rows={thermal?.rows ?? []}
           stamp={
@@ -431,7 +443,7 @@ export function CloudOverview({
   );
 }
 function useCloudDeviceReport(): DeviceReportData {
-  const { cloud, cloudError, cloudRetryAt, account } = useCloud();
+  const { cloud, cloudError, cloudRetryAt, offlineResponseAt, account } = useCloud();
   const now = useContext(ClockContext);
   const report = cloud && cloud.serial === account?.serial ? cloud : null;
   const source = account ? 'Growatt Cloud · ' + account.serial : 'Growatt Cloud';
@@ -443,66 +455,24 @@ function useCloudDeviceReport(): DeviceReportData {
     groupTime: group => group.rows.length && group.id !== 'identity' ? time : null,
     notice: (
       <>
-        {!!cloudError && <Note error={!cloudRetryAt}>{cloudError}</Note>}
+        {!!cloudError && !offlineResponseAt && <Note error={!cloudRetryAt}>{cloudError}</Note>}
         {!report && <Text style={s.small}>Awaiting the first cloud report for this inverter.</Text>}
       </>
     ),
   };
 }
 
-export function CloudDetails({ controls }: { controls: React.ReactNode }) {
+export function CloudDetails({ controls, onOpenConnectionHistory }: {
+  controls: React.ReactNode;
+  onOpenConnectionHistory?: () => void;
+}) {
   const report = useCloudDeviceReport();
-  return <DeviceReport key={report.source} report={report} controls={controls} />;
+  return <DeviceReport key={report.source} report={report} controls={controls} onOpenConnectionHistory={onOpenConnectionHistory} />;
 }
 
 export function CloudEquipmentDetails({ equipment }: { equipment: Equipment }) {
   const report = useCloudDeviceReport();
   return <EquipmentReport key={report.source} report={report} equipment={equipment} />;
-}
-export function CloudEvents() {
-  const { cloud, cloudError, cloudRetryAt } = useCloud();
-  return (
-    <FlatList
-      contentContainerStyle={s.container}
-      style={s.page}
-      data={cloud?.alarms ?? []}
-      keyExtractor={(event, i) =>
-        [event.code, event.started, event.ended, i].join('-')
-      }
-      ListHeaderComponent={
-        <View style={s.gap}>
-          <Text accessibilityRole="header" style={s.title}>
-            Fault history
-          </Text>
-          <Text style={s.body}>
-            Growatt Cloud alarms
-            {cloud?.alarmDay ? ' for ' + cloud.alarmDay : ''}
-          </Text>
-          {!!cloudError && <Note error={!cloudRetryAt}>{cloudError}</Note>}
-          {!!cloud?.alarmError && <Note error>{cloud.alarmError}</Note>}
-        </View>
-      }
-      renderItem={({ item }) => (
-        <View style={s.card}>
-          <Text style={s.h2}>{item.message || 'Reported alarm'}</Text>
-          {item.code != null && (
-            <Row label="Alarm code" value={String(item.code)} />
-          )}
-          {item.started && <Row label="Reported start" value={item.started} />}
-          {item.ended && <Row label="Reported end" value={item.ended} />}
-        </View>
-      )}
-      ListEmptyComponent={
-        <View style={s.card}>
-          <Text style={s.h3}>
-            {cloud?.alarms == null
-              ? 'Cloud alarms unavailable'
-              : 'No alarms reported for this date'}
-          </Text>
-        </View>
-      }
-    />
-  );
 }
 const a = StyleSheet.create({
   regions: { flexDirection: 'row', flexWrap: 'wrap', gap: 5 },

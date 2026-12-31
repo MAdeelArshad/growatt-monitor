@@ -18,12 +18,32 @@ function destinationFrom(env: NodeJS.ProcessEnv): Destination | 'unconfigured' |
   const publishableKey = env.SUPABASE_PUBLISHABLE_KEY?.trim();
   const token = env.GROWATT_INGEST_TOKEN?.trim();
   if (!project && !publishableKey && !token) return 'unconfigured';
-  if (!project || !publishableKey || !token || !URL.canParse(project)) return 'config_error';
+  if (!project || !publishableKey || !token || !/^[!-~]{64}$/.test(token) || !URL.canParse(project)) return 'config_error';
   const url = new URL(project);
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
     return 'config_error';
   }
   return {endpoint: url.origin + '/rest/v1/rpc/ingest_growatt_batch', publishableKey, token};
+}
+
+async function confirmsCount(response: Response, expected: number) {
+  // The RPC returns a single integer (1–200). Limit bytes before buffering the reply.
+  const reader = response.body?.getReader();
+  if (!reader) return false;
+  let body = '';
+  try {
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) return JSON.parse(body) === expected;
+      if (body.length + value.length > 32) {
+        await reader.cancel();
+        return false;
+      }
+      body += Buffer.from(value).toString('latin1');
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export class CloudSync {
@@ -98,7 +118,7 @@ export class CloudSync {
       await response.body?.cancel();
       throw new Error('Cloud ingestion failed.');
     }
-    if (await response.json() !== batch.length) throw new Error('Cloud ingestion count mismatch.');
+    if (!await confirmsCount(response, batch.length)) throw new Error('Cloud ingestion count mismatch.');
     this.store.acknowledge(batch, new Date().toISOString());
     return batch.length;
   }

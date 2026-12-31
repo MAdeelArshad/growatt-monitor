@@ -5,6 +5,21 @@ import {
   GrowattRateLimitError,
 } from './api';
 
+jest.mock('./plantUtcOffsets', () => ({plantUtcOffsets: {PLANT00001: '+05:00'}}));
+
+test('uses the configured plant clock for measurement time despite a conflicting server calendar', () => {
+  const received = '2026-12-29T06:15:23.865Z';
+  const data = {pac: 3288.5, time: '2026-12-29 11:15:04', calendar: Date.parse('2026-12-29T03:15:04.062Z')};
+  const report = decodeCloudReading({data}, 'PLANT00001', received);
+  expect(report.at).toBe('2026-12-29T06:15:04.000Z');
+  expect(report.groups[0].at).toBe(report.at);
+  expect(decodeCloudReading({data}, 'OTHER00001', received).at).toBe('2026-12-29T03:15:04.062Z');
+  const overnight = decodeCloudReading({data: {...data, time: '2026-12-28 17:00:11'}}, 'PLANT00001', received);
+  expect(overnight.at).toBe('2026-12-28T12:00:11.000Z');
+  const explicit = decodeCloudReading({data: {...data, time: '2026-12-29T10:15:04+04:00'}}, 'PLANT00001', received);
+  expect(explicit.at).toBe(report.at);
+});
+
 const serial = 'TEST001234';
 const ok = data => ({
   ok: true,
@@ -44,9 +59,24 @@ test('discovers homeowner inverters on the selected v4 host using the token head
     'https://openapi-au.growatt.com/v4/new-api/queryDeviceList?page=1',
     expect.objectContaining({
       method: 'POST',
+      credentials: 'omit',
       headers: expect.objectContaining({ token: 'example-only' }),
     }),
   );
+});
+
+test('reports a refused redirect before trying the legacy lookup', async () => {
+  global.fetch = jest.fn().mockResolvedValue({status: 307});
+  await expect(accountDevices('us', 'example-only', signal())).rejects.toThrow(/redirected/);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test('rejects a legacy plant page larger than the requested 100 entries', async () => {
+  global.fetch = jest.fn()
+    .mockResolvedValueOnce({status: 404})
+    .mockResolvedValueOnce(ok({plants: Array(101).fill({plant_id: 1})}));
+  await expect(accountDevices('us', 'example-only', signal())).rejects.toThrow(/page size/);
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 test.each([404, 405])(
@@ -441,4 +471,81 @@ test('legacy MAX uses type 4 and max_sn in its latest-data and alarm requests', 
     alarms: null,
     alarmError: expect.stringMatching(/another inverter/i),
   });
+});
+
+test('polls only current power and alarms while retaining verified period openings from previous reports', async () => {
+  const day = '2026-06-12';
+  const latest = v4({max: [{deviceSn: serial, time: day + ' 16:00:00', eacToday: 10, eacTotal: 1250.1}]});
+  const currentUrl = 'https://openapi.growatt.com/v4/new-api/queryLastData?deviceSn=' + serial + '&deviceType=max';
+  const alarmsUrl = 'https://openapi.growatt.com/v1/device/max/alarm_data';
+  global.fetch = jest.fn()
+    .mockResolvedValueOnce(latest).mockResolvedValueOnce(ok({alarms: []}))
+    .mockResolvedValueOnce(latest).mockResolvedValueOnce(ok({alarms: []}));
+  const args = ['global', 'test-only', serial, signal(), 'v4', 'max'];
+  const report = await cloudReading(...args);
+  expect(report.energyBaseline).toEqual({day, startKwh: 1240.1});
+  expect(report.yearEnergyBaseline).toBeNull();
+  const previous = {...report, energyBaseline: {day: '2026-06-01', startKwh: 1200},
+    yearEnergyBaseline: {day: '2026-01-01', startKwh: 900}};
+  const next = await cloudReading(...args, previous);
+  expect(next.energyBaseline).toEqual(previous.energyBaseline);
+  expect(next.yearEnergyBaseline).toEqual(previous.yearEnergyBaseline);
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([currentUrl, alarmsUrl, currentUrl, alarmsUrl]);
+});
+
+test('carries the saved January month opening into later annual totals for an older cached report', async () => {
+  const previous = {serial, energyBaseline: {day: '2026-01-01', startKwh: 10}};
+  global.fetch = jest.fn()
+    .mockResolvedValueOnce(ok({max_sn: serial, time: '2026-02-12 13:00:00', eacTotal: 110, eacToday: 5}))
+    .mockResolvedValueOnce(ok({alarms: []}));
+  const report = await cloudReading('global', 'test-only', serial, signal(), 'v1', 'max', previous);
+  expect(report.yearEnergyBaseline).toEqual(previous.energyBaseline);
+  expect(report.energyBaseline).toEqual({day: '2026-02-12', startKwh: 105});
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+test('calculates an opening from the selected inverter when cached counters belong to another serial', async () => {
+  const day = '2026-06-17';
+  const latest = v4({max: [{deviceSn: serial, time: day + ' 12:00:00', eacToday: 0, eacTotal: 300}]});
+  global.fetch = jest.fn().mockResolvedValueOnce(latest).mockResolvedValueOnce(ok({alarms: []}));
+  const report = await cloudReading('global', 'test-only', serial, signal(), 'v4', 'max', {
+    serial: 'OTHER00000', energyBaseline: {day: '2026-06-01', startKwh: 3},
+    yearEnergyBaseline: {day: '2026-01-01', startKwh: 0},
+  });
+  expect(report.energyBaseline).toEqual({day, startKwh: 300});
+  expect(report.yearEnergyBaseline).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+test('uses an explicit monthly AC counter without a history request and accepts a legacy calendar instant', async () => {
+  const wall = '2026-12-18 13:20:11';
+  const at = '2026-12-18T09:20:11.000Z';
+  const record = {deviceSn: serial, time: wall, calendar: {timeInMillis: Date.parse(at)},
+    eacToday: 4, eacMonth: '150.1', eacTotal: 800.1};
+  global.fetch = jest.fn().mockResolvedValueOnce(v4({max: [record]})).mockResolvedValueOnce(ok({alarms: []}));
+  const report = await cloudReading('global', 'test-only', serial, signal(), 'v4', 'max');
+  expect(report).toMatchObject({at, monthKwh: 150.1, energyBaseline: {day: '2026-12-01', startKwh: 650}});
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+test.each([[true, true], ['1', true], [false, false], ['0', false], [null, undefined], [2, undefined]])(
+  'decodes loss indicator %p independently of operating state and measured power', (lost, expected) => {
+    const report = decodeCloudReading({data: {lost, status: 1, statusText: 'Normal', pac: 16.6}}, 'TEST000001', new Date().toISOString(), 'max');
+    expect(report.loggerLost).toBe(expected);
+    expect(report.acW).toBe(16.6);
+  },
+);
+
+test('retains an annual opening through an undated reading, then invalidates historical openings on a later confirmed meter reset', async () => {
+  const previous = {serial, plantTime:'2026-06-10 11:00:00', totalKwh:1100,
+    energyBaseline:{day:'2026-06-01',startKwh:1000}, yearEnergyBaseline:{day:'2026-01-01',startKwh:800}};
+  global.fetch = jest.fn().mockResolvedValueOnce(ok({max_sn:serial,pac:14}))
+    .mockResolvedValueOnce(ok({max_sn:serial,time:'2026-06-11 12:00:00',eacTotal:1040,eacToday:5}))
+    .mockResolvedValueOnce(ok({alarms:[]}));
+  const args = ['global','test-only',serial,signal(),'v1','max'];
+  expect((await cloudReading(...args,previous)).yearEnergyBaseline).toEqual(previous.yearEnergyBaseline);
+  const reset = await cloudReading(...args,previous);
+  expect(reset.energyResetDay).toBe('2026-06-11');
+  expect(reset.yearEnergyBaseline).toBeNull();
+  expect(reset.energyBaseline?.day).not.toBe('2026-06-01');
 });

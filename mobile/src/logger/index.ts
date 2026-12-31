@@ -2,17 +2,32 @@ import {
   connectionGroup, detailIntervals, identityGroup, measurementGroup, type DetailId,
 } from '../../../server/measurements';
 import type {Codes, Connection, DeviceGroup, Energy, Sample} from '../../../server/types';
-import {candidates, checkActive, checkHost, checkPermission, checkSerial, currentWifi, nowMs, onSubnet, pause} from './network';
-import {LoggerSession, type Target} from './session';
+import {candidates, checkActive, checkHost, checkLocalIo, checkPermission, checkSerial, currentWifi, nowMs, onSubnet, pause, sameWifi, wifiChanged} from './network';
+import {LoggerSession, SocketFailure, type Target} from './session';
 
 export type {Target};
+
+export type LoggerStatus = Connection['status'] | 'unreachable' | 'wifi_unavailable' | 'wrong_subnet' |
+  'permission_denied' | 'identity_unavailable' | 'reading_unavailable';
+
+export type LoggerFailureStage = 'wifi' | 'permission' | 'connect' | 'identity' | 'power';
+export type LoggerFailureReason = SocketFailure['reason'] | 'no_wifi' | 'wifi_unavailable' |
+  'wifi_changed' | 'wrong_subnet' | 'permission_denied' | 'different_serial';
+
+export interface LoggerFailure {
+  stage: LoggerFailureStage;
+  reason: LoggerFailureReason;
+  elapsedMs: number;
+  retryInMs: number;
+}
 
 export interface LoggerUpdate {
   sample?: Sample;
   groups?: DeviceGroup[];
   codes?: Codes & {at: string};
-  status?: Connection['status'];
+  status?: LoggerStatus;
   message?: string;
+  failure?: LoggerFailure;
 }
 
 export async function preparePairing(serial: string, signal: AbortSignal, onPrompt: () => void) {
@@ -75,10 +90,7 @@ export async function discover(
 
   async function recheckWifi() {
     const latest = await currentWifi(signal);
-    if (latest.id !== network.id || latest.address !== network.address ||
-        latest.first !== network.first || latest.last !== network.last) {
-      throw new Error('Wi-Fi changed. Search again on the logger’s network.');
-    }
+    if (!sameWifi(network, latest)) throw wifiChanged();
   }
 
   try {
@@ -88,23 +100,38 @@ export async function discover(
       await probe(saved, 1500);
       if (!signal.aborted) onProgress(++checked, total);
     }
-    // iOS connects asynchronously. Android uses an equally bounded pool on the selected Wi-Fi network.
+    // Refill each slot as it finishes. One slow peer must not hold up the next 23.
     const width = 24;
-    for (let i = 0; i < hosts.length && !scan.signal.aborted; i += width) {
-      if (i || saved) await recheckWifi();
-      await Promise.all(hosts.slice(i, i + width).map(async host => {
-        await probe(host, 1000);
-        if (!scan.signal.aborted || match?.host === host) onProgress(++checked, total);
-      }));
+    let next = 0;
+    let networkCheck = Promise.resolve();
+    let lastProgressAt = -Infinity;
+    async function worker() {
+      while (next < hosts.length && !scan.signal.aborted) {
+        const index = next++;
+        if ((index === 0 && saved) || (index > 0 && index % width === 0)) {
+          networkCheck = recheckWifi();
+        }
+        await networkCheck;
+        if (scan.signal.aborted) return;
+        await probe(hosts[index], 600);
+        if (scan.signal.aborted && match?.host !== hosts[index]) return;
+        checked++;
+        const at = nowMs();
+        if (checked === total || match || at - lastProgressAt >= 150) {
+          lastProgressAt = at;
+          onProgress(checked, total);
+        }
+      }
     }
+    await Promise.all(Array.from({length: Math.min(width, hosts.length)}, worker));
     // A single-client logger can accept the socket but delay its identity while another reader polls.
     if (busy.size && !scan.signal.aborted) {
       await recheckWifi();
       await Promise.all([...busy].slice(0, width).map(host => probe(host, 1500)));
     }
     checkActive(signal);
-    if (match) return [match];
     await recheckWifi();
+    if (match) return [match];
     if (busy.size) {
       throw new Error('A device answered on port 502 but did not confirm the inverter serial. If another app is reading the logger, pause it and search again.');
     }
@@ -151,6 +178,44 @@ class Schedule {
 
 const emptyEnergy: Energy = {todayKwh: null, energyAt: null};
 
+async function openPairedLogger(target: Target, signal: AbortSignal, enter: (stage: LoggerFailureStage) => void) {
+  const network = await currentWifi(signal);
+  checkHost(target.host, network);
+  enter('permission');
+  await checkPermission(signal);
+  enter('connect');
+  try {
+    const session = await LoggerSession.open(target, network, signal);
+    return {session, network};
+  } catch (error) {
+    if (error instanceof Error && error.name === 'LoggerUnreachable') {
+      // A failed TCP connect can outlast a Wi-Fi change. Check the route before reporting it.
+      enter('wifi');
+      const latest = await currentWifi(signal);
+      checkHost(target.host, latest);
+      if (!sameWifi(network, latest)) throw wifiChanged();
+      enter('connect');
+    }
+    throw error;
+  }
+}
+
+function failedCheck(error: unknown, stage: LoggerFailureStage): Pick<LoggerFailure, 'stage' | 'reason'> & {status: LoggerStatus} {
+  const reason = error instanceof SocketFailure ? error.reason : 'unknown';
+  const code = error instanceof Error ? (error as Error & {code?: string}).code ?? error.name : undefined;
+  switch (code) {
+    case 'NoWifi': return {stage: 'wifi', reason: 'no_wifi', status: 'wifi_unavailable'};
+    case 'WifiChanged': return {stage: 'wifi', reason: 'wifi_changed', status: 'wifi_unavailable'};
+    case 'WifiUnavailable': return {stage: 'wifi', reason: 'wifi_unavailable', status: 'wifi_unavailable'};
+    case 'WrongSubnet': return {stage: 'wifi', reason: 'wrong_subnet', status: 'wrong_subnet'};
+    case 'LocalNetworkPermission': return {stage: 'permission', reason: 'permission_denied', status: 'permission_denied'};
+    case 'IdentityMismatch': return {stage: 'identity', reason: 'different_serial', status: 'identity_mismatch'};
+    case 'IdentityUnavailable': return {stage: 'identity', reason, status: 'identity_unavailable'};
+    case 'LoggerUnreachable': return {stage: 'connect', reason, status: 'unreachable'};
+    default: return {stage, reason, status: stage === 'power' ? 'reading_unavailable' : 'stale'};
+  }
+}
+
 export async function monitor(target: Target, signal: AbortSignal, onUpdate: (update: LoggerUpdate) => Promise<void>) {
   checkSerial(target.serial);
   const schedule = new Schedule();
@@ -162,16 +227,17 @@ export async function monitor(target: Target, signal: AbortSignal, onUpdate: (up
       await onUpdate({status: 'connecting'});
     }
     while (!signal.aborted) {
-      const deadline = nowMs() + POWER_INTERVAL;
+      const started = nowMs();
+      const deadline = started + POWER_INTERVAL;
       const update: LoggerUpdate = {};
       const groups: DeviceGroup[] = [];
       let session: LoggerSession | undefined;
+      let stage: LoggerFailureStage = 'wifi';
       try {
-        const network = await currentWifi(signal);
-        checkHost(target.host, network);
-        await checkPermission(signal);
-        session = await LoggerSession.open(target, network, signal);
-        const interfaceKey = (network.id ?? '') + '/' + network.address;
+        const paired = await openPairedLogger(target, signal, next => { stage = next; });
+        session = paired.session;
+        stage = 'power';
+        const interfaceKey = (paired.network.id ?? '') + '/' + paired.network.address;
         if (identifiedOn !== interfaceKey) {
           groups.push(identityGroup(target.serial), connectionGroup(target.host));
           identifiedOn = interfaceKey;
@@ -204,24 +270,22 @@ export async function monitor(target: Target, signal: AbortSignal, onUpdate: (up
                 update.codes = {at: observation.at, fault, faultSub, warning, warningSub};
               }
             }
-          } catch (error) {
+          } catch {
             schedule.retry(id, now.getTime());
-            if (id === 'codes' || id === 'energy') {
-              throw error;
-            }
           }
         }
       } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') return;
         identifiedOn = undefined;
-        update.status = error instanceof Error && error.name === 'IdentityMismatch' ? 'identity_mismatch' : 'stale';
+        const {status, ...failure} = failedCheck(error, stage);
+        update.status = status;
+        update.failure = {...failure, elapsedMs: Math.round(nowMs() - started), retryInMs: retryDelay};
         update.message = error instanceof Error ? error.message : 'Waiting to reconnect to the logger.';
       } finally {
         // ShineWiFi-X may answer just one client at a time. Release it before the idle interval.
         session?.close();
       }
-      if (signal.aborted) {
-        break;
-      }
+      checkLocalIo(signal);
       if (groups.length) {
         update.groups = groups;
       }
@@ -236,7 +300,7 @@ export async function monitor(target: Target, signal: AbortSignal, onUpdate: (up
       }
     }
   } catch (error) {
-    if (!signal.aborted) {
+    if (!signal.aborted && !(error instanceof Error && error.name === 'AbortError')) {
       throw error;
     }
   }

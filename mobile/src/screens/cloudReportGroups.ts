@@ -1,3 +1,4 @@
+import { cloudTemperatures } from './temperatureLabels';
 import type { DeviceGroup } from '../model/useMonitor';
 import type { CloudReading } from '../cloud/api';
 
@@ -24,7 +25,7 @@ export function cloudReportGroups(
   );
   const output = report.groups.find(group => group.id === 'output');
   const status = report.groups.find(group => group.id === 'status');
-  const thermal = report.groups.find(group => group.id === 'thermal');
+  const thermal = cloudTemperatures(report);
   const power =
     output?.rows.filter(row => !energyLabels.includes(row.label)) ?? [];
   const energy =
@@ -56,7 +57,9 @@ export function cloudReportGroups(
       at: report.at,
       rows: energy,
     });
-  if (thermal) groups.push({ ...thermal, id: 'inverter' });
+  if (thermal) {
+    groups.push({ ...thermal, id: 'inverter', title: 'Inverter temperatures' });
+  }
   groups.push(identity);
   return groups;
 }

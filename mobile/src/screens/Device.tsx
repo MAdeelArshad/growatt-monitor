@@ -19,6 +19,7 @@ import {
 } from '../../../web/format';
 import { GroupReadings } from './DeviceReadings';
 import { TemperatureTiles } from './Overview';
+import { localReportGroup } from './temperatureLabels';
 import { Icon, palette, s, useConnection, useData } from './ui';
 
 export type Equipment = 'solar' | 'inverter' | 'grid';
@@ -79,7 +80,7 @@ function useLocalReport(): DeviceReportData {
   const { groups, target } = useData();
   const { now, live } = useConnection();
   return {
-    groups,
+    groups: groups.map(localReportGroup),
     source: target ? 'Local logger · ' + target.serial : 'Local logger',
     groupTime: group => {
       if (!group.at) return null;
@@ -133,9 +134,11 @@ function GroupCard({
 export function DeviceReport({
   report,
   controls,
+  onOpenConnectionHistory,
 }: {
   report: DeviceReportData;
   controls: React.ReactNode;
+  onOpenConnectionHistory?: () => void;
 }) {
   const [filter, setFilter] = useState<Filter>('All');
   const groups = report.groups.some(g => g.id === 'solar')
@@ -190,6 +193,23 @@ export function DeviceReport({
                 </Pressable>
               ))}
             </View>
+            {(filter === 'Diagnostics' || filter === 'All') && onOpenConnectionHistory && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Connection history"
+                onPress={onOpenConnectionHistory}
+                style={[d.section, d.sectionHead]}
+              >
+                <View style={d.icon}>
+                  <Icon name="wifi" size={17} />
+                </View>
+                <View style={s.grow}>
+                  <Text style={s.h3}>Connection history</Text>
+                  <Text style={d.stamp}>Local logger attempts saved on this phone</Text>
+                </View>
+                <Icon name="right" color={palette.muted} size={16} />
+              </Pressable>
+            )}
           </View>
         }
         ListEmptyComponent={
@@ -205,8 +225,10 @@ export function DeviceReport({
 
 export function Devices({
   connectionControls,
+  onOpenConnectionHistory,
 }: {
   connectionControls: React.ReactNode;
+  onOpenConnectionHistory?: () => void;
 }) {
   const report = useLocalReport();
   return (
@@ -214,6 +236,7 @@ export function Devices({
       key={report.source}
       report={report}
       controls={connectionControls}
+      onOpenConnectionHistory={onOpenConnectionHistory}
     />
   );
 }
@@ -281,12 +304,7 @@ export function EquipmentReport({
   const { groups, cloud, groupTime } = report;
   const inverter = groups.find(group => group.id === 'inverter');
   const temperatures =
-    inverter?.rows
-      .filter(row => row.unit === '°C')
-      .map(row => ({
-        ...row,
-        label: row.label.replace(/ temperature$/, ''),
-      })) ?? [];
+    inverter?.rows.filter(row => row.unit === '°C') ?? [];
   return (
     <KeyboardAvoidingView
       style={s.page}

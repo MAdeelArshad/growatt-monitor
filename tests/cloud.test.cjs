@@ -150,10 +150,21 @@ test('shutdown aborts a hanging request and leaves its batch pending', async (t)
   assert.deepEqual(cloud.status(), {status: 'pending', pending: 1, lastSyncedAt: null});
 });
 
+test('an oversized acknowledgment leaves the upload queued', async (t) => {
+  const store = new Store(':memory:');
+  store.saveSample(sample());
+  const cloud = new CloudSync(store, env, async () => new Response(' '.repeat(32) + '1'));
+  t.after(async () => { await cloud.stop(); store.close(); });
+  cloud.start();
+  await nextTurn();
+  assert.equal(cloud.status().status, 'error');
+  assert.equal(store.pendingCount(), 1);
+});
+
 test('absent or invalid configuration leaves local collection available without making any request', async (t) => {
   const store = new Store(':memory:');
   t.after(() => store.close());
-  const settings = [{}, {...env, GROWATT_INGEST_TOKEN: ''}, ...[
+  const settings = [{}, {...env, GROWATT_INGEST_TOKEN: ''}, {...env, GROWATT_INGEST_TOKEN: 'invalid'}, ...[
     'http://monitor.example', 'https://user:pass@monitor.example', 'https://monitor.example/?token=x',
     'https://monitor.example/#token', 'https://monitor.example/rest/v1', 'bad url',
   ].map(SUPABASE_URL => ({...env, SUPABASE_URL}))];

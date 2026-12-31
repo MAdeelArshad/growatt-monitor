@@ -1,12 +1,15 @@
 import React, { createContext, useContext } from 'react';
 import {
+  Image,
   Pressable,
   StyleSheet,
   Text,
   View,
   type PressableProps,
 } from 'react-native';
-import Svg, { Circle, Path, Rect } from 'react-native-svg';
+import {version} from '../../package.json';
+import {displayName} from '../../app.json';
+import Svg, { Circle, Path } from 'react-native-svg';
 import type { DeviceGroup, MonitorModel } from '../model/useMonitor';
 import { observed, powerFreshMs, within } from '../../../web/format';
 
@@ -81,21 +84,27 @@ export function Icon({
   );
 }
 
+export function AppCredit() {
+  return (
+    <View style={s.card}>
+      <Text accessibilityRole="header" style={s.h2}>About this app</Text>
+      <View style={s.between}>
+        <Brand />
+        <Text style={s.small}>Version {version}</Text>
+      </View>
+      <View style={s.credit}>
+        <Text style={s.h3}>Built by Adeel</Text>
+        <Text style={s.small}>© 2026 Adeel. All rights reserved.</Text>
+      </View>
+    </View>
+  );
+}
+
 export function Brand() {
   return (
-    <View accessible accessibilityLabel="Growatt Monitor" style={s.brand}>
-      <Svg width={30} height={30} viewBox="0 0 40 40" accessible={false}>
-        <Rect width={40} height={40} rx={10} fill={palette.navy} />
-        <Circle cx={20} cy={20} r={5.4} fill={palette.gold} />
-        <Path
-          d="M20 7v3m0 20v3M7 20h3m20 0h3M10.8 10.8l2.1 2.1m14.2 14.2 2.1 2.1m0-18.4-2.1 2.1m-14.2 14.2-2.1 2.1"
-          fill="none"
-          stroke={palette.gold}
-          strokeWidth={2.2}
-          strokeLinecap="round"
-        />
-      </Svg>
-      <Text style={s.brandText}>Growatt Monitor</Text>
+    <View accessible accessibilityLabel={displayName} style={s.brand}>
+      <Image accessible={false} source={require('./assets/app-mark.png')} style={s.brandIcon} />
+      <Text style={s.brandText}>{displayName}</Text>
     </View>
   );
 }
@@ -156,15 +165,7 @@ export function useConnection() {
   const now = useContext(ClockContext);
   const live =
     model.status === 'live' && within(model.sample?.at, now, powerFreshMs);
-  const labels: Record<string, string> = {
-    connecting: 'Connecting',
-    paused: 'Paused',
-    identity_mismatch: 'Serial mismatch',
-    storage_error: 'Storage error',
-    unconfigured: 'Setup required',
-  };
-  const label = live ? 'Live' : labels[model.status] ?? 'Offline';
-  return { now, live, label };
+  return { now, live };
 }
 export function reading(row?: DeviceGroup['rows'][number]) {
   if (row?.value == null) return '—';
@@ -237,6 +238,7 @@ export const s = StyleSheet.create({
     gap: 12,
   },
   brand: { alignItems: 'center', flexDirection: 'row', gap: 8 },
+  brandIcon: { width: 30, height: 30, borderRadius: 7 },
   brandText: {
     fontSize: 17,
     fontWeight: '700',
@@ -258,6 +260,7 @@ export const s = StyleSheet.create({
   h3: { fontSize: 16, fontWeight: '700', color: palette.ink },
   body: { fontSize: 16, lineHeight: 23, color: palette.muted },
   small: { fontSize: 13, lineHeight: 19, color: palette.muted },
+  credit: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: palette.line, paddingTop: 12, gap: 3 },
   action: {
     backgroundColor: palette.blue,
     minHeight: 48,

@@ -86,9 +86,7 @@ export function Pairing({
       if (id !== task.current) return;
       const verified = results.filter(result => result.serial === serial);
       if (verified.length === 1) {
-        setBusy('connect');
-        await connect(verified[0]);
-        if (id === task.current) onDone?.();
+        onDone?.();
         return;
       }
       setMatches(verified);
@@ -175,6 +173,12 @@ export function Pairing({
         </View>
         <EquipmentPlate serial={serial} />
         <View style={s.card}>
+          {target?.serial === serial && (
+            <View style={s.between}>
+              <Text style={s.h3}>Saved logger</Text>
+              <Text selectable style={s.small}>{target.host}</Text>
+            </View>
+          )}
           <Action
             title={busy === 'search' ? 'Searching Wi-Fi…' : 'Find on Wi-Fi'}
             disabled={!ready || !!busy}

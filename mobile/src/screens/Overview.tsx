@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
+  AppState,
   Animated,
   Easing,
   Image,
@@ -16,14 +17,28 @@ import {
   longDate,
   observed,
   operatingState,
+  preciseClock,
   within,
 } from '../../../web/format';
 import type { DeviceGroup } from '../model/useMonitor';
+import { ratedAcKw } from '../../../server/nameplate';
+import type { useGrowattCloud } from '../cloud/useGrowattCloud';
+import type { PlantBestDay } from '../cloud/plantBestDay';
+import type { ObservedPeak } from '../model/observedPeak';
+import { useObservedPeak } from '../model/useObservedPeak';
+import { offsetAt, type PlantClock } from '../model/productionEnergy';
+import { usePlantOverviewTotals, type ReadPlantTotals } from './usePlantOverviewTotals';
+import { useProductionEnergy } from './useProductionEnergy';
 import type { Equipment } from './Device';
 import { Chart } from './Chart';
+import type { LivePowerSession } from '../livePowerSession';
+import type { usePowerArchiveNavigation } from './usePowerArchiveNavigation';
+import { SolarArtwork } from './SolarArtwork';
+import { inverterEfficiency } from '../model/inverterEfficiency';
+import { localTemperatureNames } from './temperatureLabels';
 import {
+  ClockContext,
   Icon,
-  Note,
   palette,
   reading,
   Row,
@@ -37,7 +52,6 @@ const equipment = [
     id: 'solar',
     title: 'Solar input',
     share: 0.44,
-    image: require('../../../web/public/solar-array.png'),
   },
   {
     id: 'inverter',
@@ -52,6 +66,7 @@ const equipment = [
     image: require('../../../web/public/grid-tower.png'),
   },
 ] as const;
+const diagramAspectRatio = 3.7;
 function FlowLink({
   active,
   watts,
@@ -115,6 +130,7 @@ interface FlowProps {
   acW: number | null;
   gridHz: number | null;
   live: boolean;
+  solarFresh?: boolean;
   open: (id: Equipment) => void;
 }
 
@@ -122,24 +138,29 @@ function power(watts: number | null) {
   return watts == null ? '—' : (watts / 1000).toFixed(2);
 }
 
-function Flow({ open, pvW, acW, gridHz, live }: FlowProps) {
+function Flow({ open, pvW, acW, gridHz, live, solarFresh = live }: FlowProps) {
   const [reduced, setReduced] = useState(true);
+  const [foreground, setForeground] = useState(AppState.currentState === 'active');
   useEffect(() => {
-    let mounted = true;
+    let waitingForInitialSetting = true;
     AccessibilityInfo.isReduceMotionEnabled()
       .then(value => {
-        if (mounted) setReduced(value);
+        if (waitingForInitialSetting) setReduced(value);
       })
       .catch(() => {});
-    const sub = AccessibilityInfo.addEventListener(
-      'reduceMotionChanged',
-      setReduced,
-    );
+    const motion = AccessibilityInfo.addEventListener('reduceMotionChanged', value => {
+      waitingForInitialSetting = false;
+      setReduced(value);
+    });
+    const visibility = AppState.addEventListener('change', state => setForeground(state === 'active'));
+    setForeground(AppState.currentState === 'active');
     return () => {
-      mounted = false;
-      sub.remove();
+      waitingForInitialSetting = false;
+      motion.remove();
+      visibility.remove();
     };
   }, []);
+  const animate = foreground && !reduced;
   const values = [
     pvW === null ? '—' : power(pvW) + ' kW',
     acW === null ? '—' : power(acW) + ' kW',
@@ -148,26 +169,19 @@ function Flow({ open, pvW, acW, gridHz, live }: FlowProps) {
   return (
     <View style={o.flow}>
       <View pointerEvents="none" style={o.landscape}>
-        <View style={o.sun}>
-          <Icon
-            name="sun"
-            size={27}
-            color={live && (pvW ?? 0) > 0 ? '#da9d30' : '#b3a386'}
-          />
-        </View>
         <View style={o.wires}>
           <View style={o.dc}>
             <FlowLink
               active={live && (pvW ?? 0) > 0}
               watts={pvW ?? 0}
-              reduced={reduced}
+              reduced={!animate}
             />
           </View>
           <View style={o.ac}>
             <FlowLink
               active={live && (acW ?? 0) > 0}
               watts={acW ?? 0}
-              reduced={reduced}
+              reduced={!animate}
             />
           </View>
         </View>
@@ -184,13 +198,10 @@ function Flow({ open, pvW, acW, gridHz, live }: FlowProps) {
             pressed && s.dim,
           ]}
         >
-          <View style={[o.figure, { aspectRatio: 3.15 * item.share }]}>
-            <Image
-              resizeMode="contain"
-              accessible={false}
-              source={item.image}
-              style={o[item.id]}
-            />
+          <View style={[o.figure, { aspectRatio: diagramAspectRatio * item.share }]}>
+            {item.id === 'solar'
+              ? <SolarArtwork producing={solarFresh && Number.isFinite(pvW) && (pvW ?? 0) > 0} animate={animate} />
+              : <Image resizeMode="contain" accessible={false} source={item.image} style={o[item.id]} />}
           </View>
           <View style={o.meterLabel}>
             <Text style={o.meterText}>{item.title}</Text>
@@ -225,15 +236,31 @@ export function ElectricalReadings({
   );
 }
 
+const shortDate = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+});
+const plantDate = new Intl.DateTimeFormat(undefined, {
+  month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC',
+});
+const plantTime = new Intl.DateTimeFormat(undefined, {
+  hour: 'numeric', minute: '2-digit', timeZone: 'UTC',
+});
+const efficiencyFormat = new Intl.NumberFormat(undefined, {style: 'percent', maximumFractionDigits: 1});
+type ProductionSource = Pick<ReturnType<typeof useGrowattCloud>, 'account' | 'cloud'>;
+
 export function OverviewHeading({ now }: { now: number }) {
   return (
-    <View style={s.titleSpace}>
-      <Text accessibilityRole="header" style={s.title}>
+    <View style={o.headingRow}>
+      <Text accessibilityRole="header" style={o.heading}>
         Production overview
       </Text>
       <View style={s.inline}>
-        <Icon name="calendar" size={15} color={palette.muted} />
-        <Text style={s.small}>{longDate.format(now)}</Text>
+        <Icon name="calendar" size={13} color={palette.muted} />
+        <Text accessibilityLabel={longDate.format(now)} style={s.small}>
+          {shortDate.format(now)}
+        </Text>
       </View>
     </View>
   );
@@ -250,27 +277,102 @@ export function readingValue(
     : null;
 }
 
+function ProductionRow({
+  label, value, source, unit = 'kWh', missing = 'Unavailable', retrievedAt, detail,
+}: {
+  label: string;
+  value: number | null;
+  source: 'Inverter' | 'Plant';
+  unit?: 'kWh' | 'kW';
+  missing?: string;
+  retrievedAt?: number;
+  detail?: string;
+}) {
+  const digits = unit === 'kW' ? 2 : 1;
+  const amount = value?.toLocaleString(undefined, {minimumFractionDigits: digits, maximumFractionDigits: unit === 'kW' ? 3 : 1});
+  const stamp = retrievedAt !== undefined
+    ? 'Retrieved ' + shortDate.format(retrievedAt) + ', ' + preciseClock.format(retrievedAt)
+    : detail;
+  const spoken = [source, label, amount === undefined ? missing : amount + ' ' + unit, stamp]
+    .filter(Boolean).join(', ');
+  return (
+    <View accessible accessibilityLabel={spoken}>
+      <View style={o.energyRow}>
+        <Text style={o.energyLabel}>{label}</Text>
+        {amount === undefined
+          ? <Text style={o.energyLabel}>{missing}</Text>
+          : <Text style={o.energy}>{amount}<Text style={o.energyUnit}> {unit}</Text></Text>}
+      </View>
+      {stamp && <Text style={o.energyStamp}>{stamp}</Text>}
+    </View>
+  );
+}
+
+function ObservedPeakRow({peak, clock}: {peak: ObservedPeak | null; clock: PlantClock}) {
+  let detail;
+  if (peak && clock !== null) {
+    const instant = Date.parse(peak.at);
+    const time = plantTime.format(instant + offsetAt(instant, clock) * 60_000);
+    detail = time + ' plant time · ' + (peak.source === 'cloud' ? 'Growatt Cloud' : 'Local Wi-Fi');
+  }
+  return <ProductionRow source="Inverter" label="Today's observed peak" unit="kW"
+    value={peak ? peak.acW / 1000 : null} detail={detail} missing="No observations yet" />;
+}
+
+function BestDayRow({best, missing}: {best?: PlantBestDay; missing: string}) {
+  let detail;
+  if (best) {
+    const date = best.day && plantDate.format(Date.parse(best.day + 'T00:00:00Z'));
+    const partial = best.day && best.coveredDays < best.elapsedDays;
+    const coverage = best.coveredDays + ' of ' + best.elapsedDays + (best.elapsedDays === 1 ? ' day' : ' days') + ' reported';
+    detail = [date, partial && 'Best of available days', coverage].filter(Boolean).join(' · ');
+  }
+  return <ProductionRow source="Plant" label="Best day this month" value={best?.kwh ?? null}
+    detail={detail} missing={missing} />;
+}
+
 export function ProductionSummary({
+  liveSession,
+  archive,
+  onChartDrag,
   heading,
   stamp,
-  ratedKw,
-  energyTitle,
-  energyKwh,
-  energyStamp,
+  efficiency,
+  account,
+  cloud,
+  readPlantTotals,
   ...flow
-}: FlowProps & {
+}: FlowProps & ProductionSource & {
+  liveSession: LivePowerSession;
+  archive?: ReturnType<typeof usePowerArchiveNavigation>;
+  onChartDrag: (dragging: boolean) => void;
   heading: string;
   stamp: string;
-  ratedKw: number | null;
-  energyTitle: string;
-  energyKwh: number | null;
-  energyStamp: string;
+  efficiency: number | null;
+  readPlantTotals?: ReadPlantTotals;
 }) {
-  const capacity = ratedKw !== null && ratedKw > 0 ? ratedKw : null;
-  const utilization =
-    capacity !== null && flow.acW !== null
-      ? Math.max(0, flow.acW / (capacity * 10))
-      : null;
+  const monitor = useData();
+  const {expanded, toggleSection} = monitor;
+  const now = useContext(ClockContext);
+  const report = cloud && cloud.serial === account?.serial ? cloud : null;
+  const energy = useProductionEnergy(account?.serial, report, now);
+  const energyStamp = energy.plantTime ? 'Plant time ' + energy.plantTime
+    : energy.at ? 'Measured ' + observed(energy.at, now, true)
+    : report ? 'Measurement time unavailable' : 'Awaiting a Growatt Cloud report';
+  const peak = useObservedPeak(monitor, account, cloud, energy.clock ?? undefined, now);
+  const showYear = !!expanded?.productionYear;
+  const plant = usePlantOverviewTotals(energy.plantMonth, showYear, readPlantTotals, energy.plantDay);
+  const missingPlant = plant.loading ? 'Loading…' : 'No cloud report';
+  const missingBest = energy.plantDay
+    ? plant.loading && !plant.bestDay ? 'Loading…' : 'No daily reports yet'
+    : 'Waiting for plant time';
+  const utilization = flow.acW === null ? null : (Math.max(0, flow.acW) / (ratedAcKw * 1000)) * 100;
+  const efficiencyText = efficiency === null ? 'Unavailable' : efficiencyFormat.format(efficiency);
+  let capacityLabel = ratedAcKw + ' kW rated capacity';
+  if (utilization !== null) {
+    const percent = utilization > 0 && utilization < 0.1 ? '<0.1' : Math.round(utilization * 10) / 10;
+    capacityLabel = percent + '% of ' + ratedAcKw + ' kW capacity';
+  }
   return (
     <>
       <View style={o.overview}>
@@ -285,20 +387,14 @@ export function ProductionSummary({
             {power(flow.acW)} <Text style={o.unit}>kW</Text>
           </Text>
           <View style={o.capacity}>
-            <Text style={o.capacityText}>
-              {capacity === null
-                ? 'Capacity unavailable'
-                : utilization === null
-                ? capacity + ' kW rated capacity'
-                : Math.round(utilization) + '% of ' + capacity + ' kW capacity'}
-            </Text>
-            {capacity !== null && (
+            <Text style={o.capacityText}>{capacityLabel}</Text>
+            {utilization !== null && (
               <View style={o.bar}>
                 <View
                   style={[
                     o.utilization,
                     {
-                      width: (Math.min(100, utilization ?? 0) +
+                      width: (Math.min(100, utilization) +
                         '%') as `${number}%`,
                     },
                   ]}
@@ -307,7 +403,12 @@ export function ProductionSummary({
             )}
           </View>
         </View>
-        <Text style={o.stamp}>{stamp}</Text>
+        <View style={o.powerMeta}>
+          <Text style={o.stamp}>{stamp}</Text>
+          <Text style={o.stamp} accessibilityLabel={'Inverter efficiency, ' + efficiencyText}>
+            Inverter efficiency <Text style={o.efficiencyValue}>{efficiencyText}</Text>
+          </Text>
+        </View>
         <Flow {...flow} />
       </View>
       <View style={o.yieldCard}>
@@ -322,27 +423,37 @@ export function ProductionSummary({
             />
           ))}
         </View>
-        <View style={o.yieldCopy}>
-          <View style={s.inline}>
-            <View style={o.sunBadge}>
-              <Icon name="sun" size={18} color={palette.gold} />
-            </View>
-            <Text accessibilityRole="header" style={o.energyTitle}>
-              {energyTitle}
-            </Text>
+        <View style={s.inline}>
+          <View style={o.sunBadge}>
+            <Icon name="sun" size={18} color={palette.gold} />
           </View>
-          <Text style={o.energyStamp}>{energyStamp}</Text>
+          <Text accessibilityRole="header" style={o.energyTitle}>Inverter production · Growatt Cloud</Text>
         </View>
-        <Text style={o.energy}>
-          {energyKwh == null
-            ? '—'
-            : energyKwh.toLocaleString(undefined, {
-                minimumFractionDigits: 1,
-                maximumFractionDigits: 1,
-              })}{' '}
-          <Text style={o.energyUnit}>kWh</Text>
-        </Text>
+        <View style={o.energyRows}>
+          <ProductionRow source="Inverter" label={energy.dailyLabel} value={energy.today} />
+          {energy.month !== null && <ProductionRow source="Inverter" label="This month" value={energy.month} />}
+          {showYear && energy.year !== null && <ProductionRow source="Inverter" label="This year" value={energy.year} />}
+          <ProductionRow source="Inverter" label="Total production" value={energy.total} />
+        </View>
+        <Text style={o.energyStamp}>{energyStamp}</Text>
+        <ObservedPeakRow peak={peak} clock={energy.clock} />
+        <View style={o.plantGroup}>
+          <Text accessibilityRole="header" style={o.energyTitle}>Plant production · Growatt Cloud</Text>
+          <ProductionRow source="Plant" label="This month" value={plant.month?.kwh ?? null}
+            retrievedAt={plant.month?.retrievedAt} missing={missingPlant} />
+          <BestDayRow best={plant.bestDay} missing={missingBest} />
+          {showYear && <ProductionRow source="Plant" label="This year" value={plant.year?.kwh ?? null}
+            retrievedAt={plant.year?.retrievedAt} missing={missingPlant} />}
+        </View>
+        <View style={s.between}>
+          <Pressable accessibilityRole="button" accessibilityState={{expanded: showYear}}
+            accessibilityLabel={showYear ? 'Hide yearly production' : 'Show yearly production'}
+            style={s.linkTouch} onPress={() => toggleSection('productionYear')}>
+            <Text style={o.energyLabel}>{showYear ? 'Hide this year' : 'Show this year'}</Text>
+          </Pressable>
+        </View>
       </View>
+      <Chart session={liveSession} now={now} archive={archive} onDragChange={onChartDrag} />
     </>
   );
 }
@@ -440,13 +551,22 @@ export function FaultSummary() {
 }
 
 export function Overview({
+  liveSession,
+  archive,
   open,
   toEvents,
-}: {
+  account = null,
+  cloud = null,
+  readPlantTotals,
+}: Partial<ProductionSource> & {
+  liveSession: LivePowerSession;
+  archive?: ReturnType<typeof usePowerArchiveNavigation>;
   open: (id: Equipment) => void;
   toEvents: () => void;
+  readPlantTotals?: ReadPlantTotals;
 }) {
-  const { sample, groups, status, events } = useData();
+  const { sample, groups, events } = useData();
+  const [chartDragging, setChartDragging] = useState(false);
   const { now, live } = useConnection();
   const meters = {
     pvW: sample?.pvW ?? null,
@@ -454,29 +574,10 @@ export function Overview({
     gridHz: sample?.gridHz ?? null,
   };
   const inverter = groups.find(group => group.id === 'inverter');
-  const sameDay =
-    sample?.energyAt &&
-    new Date(sample.energyAt).toDateString() === new Date(now).toDateString();
-  const yieldToday = sameDay ? sample?.todayKwh : null;
-  const ratedKw = readingValue(
-    groups.find(group => group.id === 'nameplate'),
-    'Rated AC output',
-    'kW',
-  );
-  const sensors = ['Inverter', 'Power module', 'Boost converter'].map(label => {
-    const row = inverter?.rows.find(r => r.label === label + ' temperature');
+  const sensors = Array.from(localTemperatureNames, ([rawLabel, label]) => {
+    const row = inverter?.rows.find(r => r.label === rawLabel);
     return { label, value: row?.value ?? null, unit: row?.unit };
   });
-  const waiting =
-    status === 'identity_mismatch'
-      ? 'The logger reported a different inverter serial. Check the logger address in Device.'
-      : status === 'storage_error'
-      ? 'Local storage is unavailable. Saved readings may be incomplete.'
-      : status === 'paused'
-      ? 'Local collection is paused.'
-      : status === 'connecting'
-      ? 'Connecting to the local logger…'
-      : 'Waiting for the local logger on Wi-Fi.';
   const hasOpenEvents = events.some(event => !event.endedAt);
   const faultCard = (
     <View style={s.card}>
@@ -489,36 +590,27 @@ export function Overview({
     </View>
   );
   return (
-    <ScrollView contentContainerStyle={s.container} style={s.page}>
+    <ScrollView contentContainerStyle={s.container} style={s.page} scrollEnabled={!chartDragging}>
       <OverviewHeading now={now} />
-      {!live && (
-        <Note
-          error={status === 'storage_error' || status === 'identity_mismatch'}
-        >
-          {waiting}
-        </Note>
-      )}
       <ProductionSummary
+        liveSession={liveSession}
+        archive={archive}
+        onChartDrag={setChartDragging}
+        account={account}
+        cloud={cloud}
+        readPlantTotals={readPlantTotals}
         heading={live || !sample ? 'Current output' : 'Last recorded output'}
+        efficiency={live ? inverterEfficiency(meters.acW, meters.pvW) : null}
         stamp={
           sample
             ? 'Last local reading ' + observed(sample.at, now, true)
             : 'Awaiting first local reading'
-        }
-        ratedKw={ratedKw}
-        energyTitle="Energy today"
-        energyKwh={yieldToday ?? null}
-        energyStamp={
-          yieldToday != null && sample?.energyAt
-            ? measurementStamp(sample.energyAt, now, live)
-            : 'Awaiting today’s energy reading'
         }
         {...meters}
         open={open}
         live={live}
       />
       {hasOpenEvents && faultCard}
-      <Chart />
       <View style={s.card}>
         <OverviewCardTitle
           title="Inverter status"
@@ -559,6 +651,15 @@ export function Overview({
   );
 }
 const o = StyleSheet.create({
+  headingRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: 10,
+    rowGap: 2,
+  },
+  heading: { fontSize: 21, fontWeight: '700', color: palette.ink },
   overview: {
     borderRadius: 20,
     borderWidth: 1,
@@ -567,7 +668,7 @@ const o = StyleSheet.create({
     backgroundImage:
       'radial-gradient(ellipse at 86% 20%, #fff5d7 0%, transparent 42%), linear-gradient(110deg, #e7f2ff 0%, #e3effb 53%, #f1f4ee 100%)',
     paddingHorizontal: 16,
-    paddingVertical: 14,
+    paddingVertical: 11,
     overflow: 'hidden',
   },
   outputLabel: { fontSize: 16, fontWeight: '600', color: palette.ink },
@@ -580,7 +681,7 @@ const o = StyleSheet.create({
     marginTop: 5,
   },
   power: {
-    fontSize: 48,
+    fontSize: 40,
     letterSpacing: -2.8,
     color: '#152d4e',
     fontWeight: '600',
@@ -597,6 +698,8 @@ const o = StyleSheet.create({
   },
   utilization: { height: 4, borderRadius: 4, backgroundColor: '#286da6' },
   stamp: { fontSize: 11, color: '#465f78', marginTop: 3 },
+  powerMeta: {flexDirection: 'row', flexWrap: 'wrap', columnGap: 8, justifyContent: 'space-between'},
+  efficiencyValue: {fontWeight: '700', fontVariant: ['tabular-nums'], color: palette.ink},
   flow: {
     width: '100%',
     maxWidth: 410,
@@ -604,8 +707,7 @@ const o = StyleSheet.create({
     flexDirection: 'row',
     marginTop: 5,
   },
-  landscape: { position: 'absolute', top: 0, width: '100%', aspectRatio: 3.15 },
-  sun: { position: 'absolute', left: '7%', top: 2 },
+  landscape: { position: 'absolute', top: 0, width: '100%', aspectRatio: diagramAspectRatio },
   wires: {
     position: 'absolute',
     left: '38%',
@@ -637,13 +739,6 @@ const o = StyleSheet.create({
   },
   meter: { alignItems: 'center', minHeight: 44 },
   figure: { width: '100%' },
-  solar: {
-    position: 'absolute',
-    left: 0,
-    bottom: '5%',
-    width: '100%',
-    height: '71%',
-  },
   inverter: {
     position: 'absolute',
     alignSelf: 'center',
@@ -683,13 +778,9 @@ const o = StyleSheet.create({
   yieldCard: {
     borderRadius: 18,
     overflow: 'hidden',
-    minHeight: 83,
     paddingHorizontal: 18,
     paddingVertical: 12,
-    flexDirection: 'row',
-    flexWrap: 'wrap',
     gap: 8,
-    alignItems: 'center',
     backgroundColor: '#192f4b',
   },
   rings: {
@@ -702,7 +793,10 @@ const o = StyleSheet.create({
     alignItems: 'center',
   },
   ring: { position: 'absolute', borderWidth: 1, borderColor: '#ffffff17' },
-  yieldCopy: { flexGrow: 1, flexBasis: 145, gap: 3 },
+  energyRows: {gap: 2},
+  plantGroup: {gap: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#73859a', paddingTop: 10},
+  energyRow: {flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', columnGap: 8},
+  energyLabel: {fontSize: 14, color: '#f0f5fa'},
   sunBadge: {
     width: 27,
     height: 27,
@@ -718,14 +812,14 @@ const o = StyleSheet.create({
     flexShrink: 1,
   },
   energy: {
-    fontSize: 32,
+    fontSize: 23,
     fontWeight: '600',
     color: 'white',
-    letterSpacing: -1.3,
+    letterSpacing: -0.5,
     fontVariant: ['tabular-nums'],
   },
   energyUnit: {
-    fontSize: 16,
+    fontSize: 13,
     fontWeight: '500',
     letterSpacing: -0.3,
     color: '#d1deeb',
